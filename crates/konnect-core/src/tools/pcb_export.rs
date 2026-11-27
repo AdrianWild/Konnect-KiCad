@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use tokio::task;
 
 use super::cli;
+use super::cli_ext;
 
 // ─── Severity filter helpers ──────────────────────────────────────────────────
 
@@ -127,7 +128,17 @@ pub fn tools() -> Vec<ToolDef> {
                         "description": "Exact layer names to export. Omit or pass an empty array to auto-select enabled copper, F/B.Mask, F/B.SilkS, and Edge.Cuts.",
                         "items": { "type": "string" }
                     },
-                    "drill_file": { "type": "boolean", "description": "Also generate Excellon drill file", "default": true }
+                    "drill_file": { "type": "boolean", "description": "Also generate Excellon drill files (separate PTH/NPTH). Use `export_drill` for drill maps, reports, Gerber-format drill or other drill options.", "default": true },
+                    "use_board_plot_settings": { "type": "boolean", "default": false, "description": "Use the Gerber plot settings stored in the board file (File → Plot) instead of kicad-cli defaults." },
+                    "subtract_soldermask": { "type": "boolean", "default": false, "description": "Subtract solder-mask openings from the silkscreen layers." },
+                    "use_drill_file_origin": { "type": "boolean", "default": false, "description": "Use the drill/place file origin as the coordinate origin." },
+                    "check_zones": { "type": "boolean", "default": false, "description": "Check zone fills and refill them if out of date before plotting (in the export only; the board file is not saved)." },
+                    "disable_x2": { "type": "boolean", "default": false, "description": "Write plain RS-274X without Gerber X2 attributes." },
+                    "exclude_refdes": { "type": "boolean", "default": false, "description": "Leave reference designator text out of the plots." },
+                    "exclude_value": { "type": "boolean", "default": false, "description": "Leave footprint value text out of the plots." },
+                    "precision": { "type": "integer", "enum": [5, 6], "description": "Gerber coordinate precision (decimal digits). KiCad default: 6." },
+                    "variant": cli_ext::variant_schema(),
+                    "variables": cli_ext::variables_schema()
                 },
                 "required": ["board", "output_dir"]
             }),
@@ -146,7 +157,16 @@ pub fn tools() -> Vec<ToolDef> {
                         "description": "Layer names to include (empty = all visible layers)",
                         "items": { "type": "string" }
                     },
-                    "black_and_white": { "type": "boolean", "description": "Render in black and white", "default": false }
+                    "black_and_white": { "type": "boolean", "description": "Render in black and white", "default": false },
+                    "mirror": { "type": "boolean", "default": false, "description": "Mirror the plot (useful for viewing bottom layers)." },
+                    "negative": { "type": "boolean", "default": false, "description": "Plot as a negative." },
+                    "theme": { "type": "string", "description": "Colour theme name. Default: the PCB editor's theme." },
+                    "check_zones": { "type": "boolean", "default": false, "description": "Check zone fills and refill them if out of date before plotting." },
+                    "subtract_soldermask": { "type": "boolean", "default": false, "description": "Subtract solder-mask openings from silkscreen." },
+                    "drawing_sheet": { "type": "string", "description": "Path to a .kicad_wks drawing sheet that overrides the project's." },
+                    "include_border_title": { "type": "boolean", "default": false, "description": "Include the page border and title block." },
+                    "variant": cli_ext::variant_schema(),
+                    "variables": cli_ext::variables_schema()
                 },
                 "required": ["board", "output"]
             }),
@@ -165,7 +185,17 @@ pub fn tools() -> Vec<ToolDef> {
                         "description": "Layer names to include (empty = all visible layers)",
                         "items": { "type": "string" }
                     },
-                    "black_and_white": { "type": "boolean", "description": "Render in black and white", "default": false }
+                    "black_and_white": { "type": "boolean", "description": "Render in black and white", "default": false },
+                    "mirror": { "type": "boolean", "default": false, "description": "Mirror the plot (useful for viewing bottom layers)." },
+                    "negative": { "type": "boolean", "default": false, "description": "Plot as a negative." },
+                    "theme": { "type": "string", "description": "Colour theme name. Default: the PCB editor's theme." },
+                    "check_zones": { "type": "boolean", "default": false, "description": "Check zone fills and refill them if out of date before plotting." },
+                    "subtract_soldermask": { "type": "boolean", "default": false, "description": "Subtract solder-mask openings from silkscreen." },
+                    "drawing_sheet": { "type": "string", "description": "Path to a .kicad_wks drawing sheet that overrides the project's." },
+                    "fit_page_to_board": { "type": "boolean", "default": false, "description": "Shrink the page to the board's bounding box." },
+                    "exclude_drawing_sheet": { "type": "boolean", "default": false, "description": "Leave out the drawing sheet (border and title block)." },
+                    "variant": cli_ext::variant_schema(),
+                    "variables": cli_ext::variables_schema()
                 },
                 "required": ["board", "output"]
             }),
@@ -173,22 +203,47 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "export_3d",
-            "Export the PCB as a 3D model (STEP or VRML) using kicad-cli.",
+            "Export the PCB as a 3D model using kicad-cli: STEP, STEPZ, VRML, GLB (binary glTF), \
+             BREP, STL, PLY, U3D, XAO or 3D PDF. Every format except VRML can also export copper, \
+             silkscreen and solder mask, filter components or nets, and omit the board body. The \
+             model is reported only after kicad-cli wrote a non-empty file in this call; an \
+             existing file at `output` is replaced.",
             json!({
                 "type": "object",
                 "properties": {
                     "board": { "type": "string", "description": "Path to .kicad_pcb file" },
-                    "output": { "type": "string", "description": "Output file path (.step or .wrl)" },
+                    "output": { "type": "string", "description": "Output file path, e.g. board.step, board.glb, board.stl, board.wrl, board.pdf" },
                     "format": {
                         "type": "string",
-                        "description": "Export format: 'step' (default) or 'vrml'",
+                        "enum": ["step", "stpz", "vrml", "glb", "brep", "stl", "ply", "u3d", "xao", "3dpdf", "stp", "wrl", "gltf", "pdf3d"],
+                        "description": "Export format: step, stpz, vrml, glb (binary glTF), brep, stl, ply, u3d, xao or 3dpdf. 'stp', 'wrl', 'gltf' and 'pdf3d' remain accepted as aliases of step, vrml, glb and 3dpdf.",
                         "default": "step"
                     },
                     "include_unspecified": {
                         "type": "boolean",
                         "description": "Include footprints with unspecified 3D models",
                         "default": false
-                    }
+                    },
+                    "exclude_dnp": { "type": "boolean", "default": false, "description": "Leave out models of Do-Not-Populate footprints." },
+                    "board_only": { "type": "boolean", "default": false, "description": "Export the bare board with no components. Not VRML." },
+                    "no_board_body": { "type": "boolean", "default": false, "description": "Leave out the board body (e.g. copper-only export). Not VRML." },
+                    "component_filter": { "type": "string", "description": "Only include component models whose reference matches this comma-separated list; wildcards allowed, e.g. 'U*,J1'. Not VRML." },
+                    "net_filter": { "type": "string", "description": "Only include copper belonging to nets matching this wildcard, e.g. 'GND'. Not VRML." },
+                    "include_tracks": { "type": "boolean", "default": false, "description": "Export tracks and vias as geometry. Not VRML." },
+                    "include_pads": { "type": "boolean", "default": false, "description": "Export pads as geometry. Not VRML." },
+                    "include_zones": { "type": "boolean", "default": false, "description": "Export filled zones as geometry. Not VRML." },
+                    "include_inner_copper": { "type": "boolean", "default": false, "description": "Also export copper on inner layers. Not VRML." },
+                    "include_silkscreen": { "type": "boolean", "default": false, "description": "Export silkscreen graphics as flat faces. Not VRML." },
+                    "include_soldermask": { "type": "boolean", "default": false, "description": "Export solder-mask layers as flat faces. Not VRML." },
+                    "fuse_shapes": { "type": "boolean", "default": false, "description": "Fuse overlapping copper geometry together (slow on dense boards). Not VRML." },
+                    "fill_all_vias": { "type": "boolean", "default": false, "description": "Do not cut via holes in copper layers. Not VRML." },
+                    "cut_vias_in_body": { "type": "boolean", "default": false, "description": "Cut via holes in the board body even when copper is not exported. Not VRML." },
+                    "substitute_models": { "type": "boolean", "default": false, "description": "Use a STEP/IGS model of the same name in place of a VRML footprint model. Not VRML." },
+                    "origin": { "type": "string", "enum": ["default", "grid", "drill", "user"], "default": "default", "description": "Model origin: KiCad's default, the board's grid origin, its drill/place origin, or `user_origin`. VRML supports only 'default' and 'user'." },
+                    "user_origin": { "type": "string", "description": "Origin for origin: 'user', e.g. '25.4x25.4mm' or '1x1in'." },
+                    "vrml_units": { "type": "string", "enum": ["mm", "m", "in", "tenths"], "description": "VRML only: output units. KiCad default: in." },
+                    "variant": cli_ext::variant_schema(),
+                    "variables": cli_ext::variables_schema()
                 },
                 "required": ["board", "output"]
             }),
@@ -224,7 +279,15 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "boolean",
                         "description": "Exclude 'Do Not Place' components",
                         "default": true
-                    }
+                    },
+                    "preset": { "type": "string", "description": "Named BOM preset stored in the schematic, e.g. 'Grouped By Value'." },
+                    "format_preset": { "type": "string", "description": "Named BOM format preset stored in the schematic, e.g. 'CSV'." },
+                    "sort_field": { "type": "string", "description": "Field to sort rows by, ascending. KiCad default: Reference. (Descending order is not offered: kicad-cli 10.0.7 aborts on its --sort-asc option.)" },
+                    "filter": { "type": "string", "description": "Filter string that removes matching output lines." },
+                    "field_delimiter": { "type": "string", "description": "Separator between columns. KiCad default: ','." },
+                    "string_delimiter": { "type": "string", "description": "Character that surrounds each field. KiCad default: '\"'." },
+                    "ref_delimiter": { "type": "string", "description": "Separator between individual references in a grouped row. KiCad default: ','." },
+                    "variant": cli_ext::variant_schema()
                 },
                 "required": ["schematic", "output"]
             }),
@@ -313,7 +376,13 @@ pub fn tools() -> Vec<ToolDef> {
                         "description": "Coordinate units for CSV: 'mm' (default) or 'in'. Gerber position output has format-defined units.",
                         "enum": ["mm", "in"],
                         "default": "mm"
-                    }
+                    },
+                    "exclude_dnp": { "type": "boolean", "default": false, "description": "Leave out footprints flagged Do-Not-Populate." },
+                    "smd_only": { "type": "boolean", "default": false, "description": "CSV only: include only SMD footprints." },
+                    "exclude_through_hole": { "type": "boolean", "default": false, "description": "CSV only: leave out every footprint that has a through-hole pad." },
+                    "bottom_negate_x": { "type": "boolean", "default": false, "description": "CSV only: write negative X coordinates for bottom-side footprints." },
+                    "use_drill_file_origin": { "type": "boolean", "default": false, "description": "CSV only: measure from the drill/place file origin instead of the page origin." },
+                    "variant": cli_ext::variant_schema()
                 },
                 "required": ["board", "output"]
             }),
@@ -411,6 +480,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "output": { "type": "string", "description": "Optional path to write DRC report JSON" },
                     "sync_live_board": { "type": "boolean", "default": false, "description": "Bind the requested open board, optionally refill, save and verify its persisted snapshot before CLI DRC. Finish other mutations first." },
                     "refill_zones": { "type": "boolean", "default": false, "description": "Refill before checking: persisted IPC fill with sync_live_board, analysis-only CLI fill otherwise." },
+                    "all_track_errors": { "type": "boolean", "default": false, "description": "Report every violation on each track instead of only the first one KiCad finds per track. Slower; use when clearing a routed board." },
                     "severity": {
                         "type": "string",
                         "description": "Minimum severity to include: 'error', 'warning' (default), 'info'",
@@ -420,6 +490,109 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["board"]
             }),
             |args, ctx| async move { handle_get_drc_violations(args, ctx).await }
+        ),
+        tool!(
+            "export_drill",
+            "Generate drill files with kicad-cli, with the options `export_gerber`'s bundled \
+             drill step does not offer: Excellon or Gerber X2 drill format, units, zero format, \
+             plot or absolute origin, a drill map (PDF/SVG/DXF/Gerber/PS), a drill report and a \
+             tenting file. Plated and non-plated holes go to separate files by default. Returns \
+             only files written by this call.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to .kicad_pcb file" },
+                    "output_dir": { "type": "string", "description": "Directory to write the drill files into" },
+                    "format": { "type": "string", "enum": ["excellon", "gerber"], "default": "excellon", "description": "Drill file format." },
+                    "origin": { "type": "string", "enum": ["absolute", "plot"], "description": "Coordinate origin: 'absolute' (KiCad default) or 'plot' (the drill/place file origin)." },
+                    "separate_plated": { "type": "boolean", "default": true, "description": "Excellon: write PTH and NPTH holes to separate files. A single mixed file marks NPTH tools only in a comment many readers drop." },
+                    "units": { "type": "string", "enum": ["mm", "in"], "description": "Excellon only: output units. KiCad default: mm." },
+                    "zeros_format": { "type": "string", "enum": ["decimal", "suppressleading", "suppresstrailing", "keep"], "description": "Excellon only: zero format. KiCad default: decimal." },
+                    "oval_format": { "type": "string", "enum": ["route", "alternate"], "description": "Excellon only: how oval holes are written. KiCad default: alternate." },
+                    "mirror_y": { "type": "boolean", "default": false, "description": "Excellon only: mirror the Y axis." },
+                    "minimal_header": { "type": "boolean", "default": false, "description": "Excellon only: write a minimal header." },
+                    "generate_map": { "type": "boolean", "default": false, "description": "Also write a drill map." },
+                    "map_format": { "type": "string", "enum": ["pdf", "gerberx2", "ps", "dxf", "svg"], "description": "Drill map format; requires generate_map. KiCad default: pdf." },
+                    "generate_report": { "type": "boolean", "default": false, "description": "Also write a drill report (<board>-drill-report.rpt) listing tools and hole counts." },
+                    "generate_tenting": { "type": "boolean", "default": false, "description": "Also write a file for via tenting." }
+                },
+                "required": ["board", "output_dir"]
+            }),
+            |args, ctx| async move { handle_export_drill(args, ctx).await }
+        ),
+        tool!(
+            "get_board_statistics",
+            "Return KiCad's own board statistics report for a saved .kicad_pcb, as JSON: board \
+             size and area, component and pad counts by type and side, via and drill-hole \
+             tables. Runs kicad-cli on the file on disk, so save a live board first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to .kicad_pcb file" },
+                    "units": { "type": "string", "enum": ["mm", "in"], "description": "Report units. KiCad default: mm." },
+                    "exclude_footprints_without_pads": { "type": "boolean", "default": false, "description": "Leave footprints that have no pads out of the component counts." },
+                    "subtract_holes_from_board": { "type": "boolean", "default": false, "description": "Subtract holes from the reported board area." },
+                    "subtract_holes_from_copper": { "type": "boolean", "default": false, "description": "Subtract holes from the reported copper areas." }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { handle_get_board_statistics(args, ctx).await }
+        ),
+        tool!(
+            "import_pcb",
+            "Convert a board from another EDA tool into a new .kicad_pcb using kicad-cli: PADS, \
+             Altium, Eagle, CADSTAR, Fabmaster, P-CAD or SolidWorks PCB. Non-destructive: an \
+             existing `output` is refused, never replaced. Returns kicad-cli's import report \
+             (layer mapping, warnings) when it wrote one. Only the board is converted; there is \
+             no schematic import in kicad-cli.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Path to the foreign board file (e.g. .brd, .PcbDoc, .asc, .cpa)" },
+                    "output": { "type": "string", "description": "New .kicad_pcb path to create. Must not exist." },
+                    "format": { "type": "string", "enum": ["auto", "pads", "altium", "eagle", "cadstar", "fabmaster", "pcad", "solidworks"], "default": "auto", "description": "Input format hint. 'auto' lets KiCad detect it." }
+                },
+                "required": ["input", "output"]
+            }),
+            |args, ctx| async move { handle_import_pcb(args, ctx).await }
+        ),
+        tool!(
+            "upgrade_file_format",
+            "Re-save a KiCad file in the current file format with kicad-cli, the way KiCad \
+             does when it saves a file from an older version: a schematic (.kicad_sch), a \
+             board (.kicad_pcb), a symbol library (.kicad_sym) or a footprint library \
+             (.pretty directory). The file is rewritten in place, so a board that KiCad \
+             holds open is refused. Reports the format version before and after. With \
+             `force`, the file is re-saved even when it is already current — which also \
+             normalises a hand- or tool-edited file to KiCad's own layout.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to a .kicad_sch, .kicad_pcb or .kicad_sym file, or a .pretty directory" },
+                    "force": { "type": "boolean", "default": false, "description": "Re-save even if the file is already in the current format" }
+                },
+                "required": ["path"]
+            }),
+            |args, ctx| async move { handle_upgrade_file_format(args, ctx).await }
+        ),
+        tool!(
+            "run_jobset",
+            "Run a KiCad jobset (.kicad_jobset) against a project with kicad-cli: the saved, \
+             repeatable batch of plots, exports and checks defined in KiCad's Jobsets editor. \
+             Outputs are written where the jobset says; a relative output path is resolved against \
+             the project directory. Returns kicad-cli's per-job log; a failed \
+             job is an error carrying that log. Konnect does not author jobsets.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "Path to the .kicad_pro project the jobset runs against" },
+                    "jobset": { "type": "string", "description": "Path to the .kicad_jobset file" },
+                    "output_id": { "type": "string", "description": "Run only this jobset output (destination) id. Omit to run every output the jobset defines." },
+                    "stop_on_error": { "type": "boolean", "default": false, "description": "Stop at the first failed job instead of running the rest." }
+                },
+                "required": ["project", "jobset"]
+            }),
+            |args, ctx| async move { handle_run_jobset(args, ctx).await }
         ),
     ]
 }
@@ -445,12 +618,19 @@ async fn handle_export_gerber(
         requested_layers
     };
     let layer_refs = layers.iter().map(String::as_str).collect::<Vec<_>>();
+    // Parsed before the output directory is created: a refused option must not
+    // leave an empty directory behind.
+    let extra = match cli_ext::gerber_flags_from(args) {
+        Ok(extra) => extra,
+        Err(error) => return Ok(error),
+    };
 
     // Ensure output dir exists
     tokio::fs::create_dir_all(&output_dir).await?;
 
     let cli = &ctx.config.kicad_cli;
-    let mut verified_files = cli::export_gerber(cli, &board, &output_dir, &layer_refs).await?;
+    let mut verified_files =
+        cli::export_gerber_with_extra(cli, &board, &output_dir, &layer_refs, &extra).await?;
 
     if drill {
         // kicad-cli also has a dedicated drill export. Its --output is a
@@ -501,8 +681,13 @@ async fn handle_export_pdf(
     let layer_refs: Vec<&str> = layers.iter().map(|s| s.as_str()).collect();
     let black_and_white = args["black_and_white"].as_bool().unwrap_or(false);
 
+    let extra = match cli_ext::pcb_plot_flags_from(args, cli_ext::PcbPlot::Pdf) {
+        Ok(extra) => extra,
+        Err(error) => return Ok(error),
+    };
+
     let cli = &ctx.config.kicad_cli;
-    cli::export_pdf(cli, &board, &output, &layer_refs, black_and_white).await?;
+    cli::export_pdf_with_extra(cli, &board, &output, &layer_refs, black_and_white, &extra).await?;
 
     Ok(CallToolResult::text(
         serde_json::to_string(&json!({
@@ -532,8 +717,14 @@ async fn handle_export_svg(
     let layer_refs: Vec<&str> = layers.iter().map(|s| s.as_str()).collect();
     let black_and_white = args["black_and_white"].as_bool().unwrap_or(false);
 
+    let extra = match cli_ext::pcb_plot_flags_from(args, cli_ext::PcbPlot::Svg) {
+        Ok(extra) => extra,
+        Err(error) => return Ok(error),
+    };
+
     let cli = &ctx.config.kicad_cli;
-    cli::export_svg_pcb(cli, &board, &output, &layer_refs, black_and_white).await?;
+    cli::export_svg_pcb_with_extra(cli, &board, &output, &layer_refs, black_and_white, &extra)
+        .await?;
 
     Ok(CallToolResult::text(
         serde_json::to_string(&json!({
@@ -551,18 +742,37 @@ async fn handle_export_3d(
 ) -> anyhow::Result<CallToolResult> {
     let board = get_path(args, "board")?;
     let output = get_path(args, "output")?;
-    let format = args["format"].as_str().unwrap_or("step");
+    let format = match args.get("format") {
+        None | Some(serde_json::Value::Null) => "step",
+        Some(serde_json::Value::String(format)) => format.as_str(),
+        Some(_) => return Ok(invalid_export_argument("format", "must be a string")),
+    };
     let include_unspecified = args["include_unspecified"].as_bool().unwrap_or(false);
+    let Some(subcommand) = cli_ext::model_subcommand(format) else {
+        return Ok(invalid_export_argument(
+            "format",
+            format!(
+                "unsupported 3D format '{format}'; supported: {}",
+                cli_ext::MODEL_FORMATS.join(", ")
+            ),
+        ));
+    };
+    let flags = match cli_ext::model_flags_from(args, subcommand) {
+        Ok(flags) => flags,
+        Err(error) => return Ok(error),
+    };
 
     let cli = &ctx.config.kicad_cli;
-    cli::export_3d(cli, &board, &output, format, include_unspecified).await?;
+    let bytes = cli_ext::export_model(cli, &board, &output, subcommand, &flags).await?;
 
     Ok(CallToolResult::text(
         serde_json::to_string(&json!({
             "success": true,
-            "format": format,
+            "format": subcommand,
             "include_unspecified": include_unspecified,
-            "output": output.to_str().unwrap_or("")
+            "output": output.to_str().unwrap_or(""),
+            "bytes": bytes,
+            "kicad_cli_options": flags
         }))
         .unwrap(),
     ))
@@ -594,8 +804,13 @@ async fn handle_export_bom(
         exclude_dnp: args["exclude_dnp"].as_bool().unwrap_or(true),
     };
 
+    let extra = match cli_ext::bom_flags_from(args) {
+        Ok(extra) => extra,
+        Err(error) => return Ok(error),
+    };
+
     let cli = &ctx.config.kicad_cli;
-    cli::export_bom(cli, &schematic, &output, &options).await?;
+    cli::export_bom_with_extra(cli, &schematic, &output, &options, &extra).await?;
 
     Ok(CallToolResult::text(
         serde_json::to_string(&json!({
@@ -914,13 +1129,34 @@ async fn handle_export_position_file(
         return Ok(invalid_export_argument(field, reason));
     }
 
+    let exclude_dnp = match args.get("exclude_dnp") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => return Ok(invalid_export_argument("exclude_dnp", "must be a boolean")),
+    };
+    let extra = match cli_ext::position_flags_from(args, format) {
+        Ok(extra) => extra,
+        Err(error) => return Ok(error),
+    };
+
     let cli = &ctx.config.kicad_cli;
-    cli::export_position_file(cli, &board, &output, format, units, side).await?;
+    cli::export_position_file_with_extra(
+        cli,
+        &board,
+        &output,
+        format,
+        units,
+        side,
+        exclude_dnp,
+        &extra,
+    )
+    .await?;
 
     let mut result = json!({
         "success": true,
         "format": format,
         "side": side,
+        "exclude_dnp": exclude_dnp,
         "output": output.to_str().unwrap_or("")
     });
     if format != "gerber" {
@@ -1116,6 +1352,287 @@ async fn handle_get_drc_violations(
     Ok(CallToolResult::text(
         serde_json::to_string(&summary).unwrap(),
     ))
+}
+
+// ─── kicad-cli extensions: drill, statistics, import, jobsets ────────────────
+
+fn optional_bool(args: &serde_json::Value, field: &str) -> Result<bool, CallToolResult> {
+    match args.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(invalid_export_argument(field, "must be a boolean")),
+    }
+}
+
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    let mut names = paths
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+async fn handle_export_drill(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    let output_dir = get_path(args, "output_dir")?;
+    if !board.is_file() {
+        return Ok(invalid_export_argument("board", "file does not exist"));
+    }
+    let flags = match cli_ext::drill_flags_from(args) {
+        Ok(flags) => flags,
+        Err(error) => return Ok(error),
+    };
+    let generate_report = match optional_bool(args, "generate_report") {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+
+    let files = cli_ext::export_drill_files(
+        &ctx.config.kicad_cli,
+        &board,
+        &output_dir,
+        &flags,
+        generate_report,
+    )
+    .await?;
+
+    Ok(CallToolResult::json(&json!({
+        "success": true,
+        "output_dir": output_dir.to_str().unwrap_or(""),
+        "files": file_names(&files),
+        "kicad_cli_options": flags
+    })))
+}
+
+async fn handle_get_board_statistics(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    if !board.is_file() {
+        return Ok(invalid_export_argument("board", "file does not exist"));
+    }
+    let flags = match cli_ext::stats_flags_from(args) {
+        Ok(flags) => flags,
+        Err(error) => return Ok(error),
+    };
+    let statistics = cli_ext::board_statistics(&ctx.config.kicad_cli, &board, &flags).await?;
+    Ok(CallToolResult::json(&json!({
+        "board": board.to_str().unwrap_or(""),
+        "source": "saved_file",
+        "statistics": statistics
+    })))
+}
+
+async fn handle_import_pcb(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let input = get_path(args, "input")?;
+    let output = get_path(args, "output")?;
+    let format = match args.get("format") {
+        None | Some(serde_json::Value::Null) => "auto",
+        Some(serde_json::Value::String(format)) => format.as_str(),
+        Some(_) => return Ok(invalid_export_argument("format", "must be a string")),
+    };
+    if !cli_ext::IMPORT_FORMATS.contains(&format) {
+        return Ok(invalid_export_argument(
+            "format",
+            format!("must be one of {}", cli_ext::IMPORT_FORMATS.join(", ")),
+        ));
+    }
+    if !input.is_file() {
+        return Ok(invalid_export_argument("input", "file does not exist"));
+    }
+    if !extension_is(&output, "kicad_pcb") {
+        return Ok(invalid_export_argument(
+            "output",
+            "must have the .kicad_pcb extension",
+        ));
+    }
+    if output.exists() {
+        let paths = vec![output.display().to_string()];
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::Conflict {
+                paths: paths.clone(),
+            },
+            format!(
+                "Board import is non-destructive; remove or choose a new output path: {}",
+                paths.join(", ")
+            ),
+        ));
+    }
+
+    let outcome = cli_ext::import_board(&ctx.config.kicad_cli, &input, &output, format).await?;
+    let mut result = json!({
+        "success": true,
+        "input": input.to_str().unwrap_or(""),
+        "output": output.to_str().unwrap_or(""),
+        "format": format,
+        "bytes": outcome.bytes,
+        "report": outcome.report
+    });
+    let diagnostics = outcome.stderr.trim();
+    if !diagnostics.is_empty() {
+        result["kicad_cli_diagnostics"] = json!(diagnostics);
+    }
+    Ok(CallToolResult::json(&result))
+}
+
+/// The `(version N)` a KiCad S-expression file declares near its top.
+fn declared_format_version(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let head = &text[..text.len().min(400)];
+    let at = head.find("(version ")? + "(version ".len();
+    Some(head[at..].split(')').next()?.trim().to_string())
+}
+
+async fn handle_upgrade_file_format(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let path = get_path(args, "path")?;
+    let force = match optional_bool(args, "force") {
+        Ok(force) => force,
+        Err(error) => return Ok(error),
+    };
+    let kind = if path.is_dir() && extension_is(&path, "pretty") {
+        "fp"
+    } else if path.is_file() && extension_is(&path, "kicad_sch") {
+        "sch"
+    } else if path.is_file() && extension_is(&path, "kicad_pcb") {
+        "pcb"
+    } else if path.is_file() && extension_is(&path, "kicad_sym") {
+        "sym"
+    } else {
+        return Ok(invalid_export_argument(
+            "path",
+            "must be an existing .kicad_sch, .kicad_pcb or .kicad_sym file, or a .pretty directory",
+        ));
+    };
+    // The file is rewritten in place: never underneath a KiCad that holds it.
+    if kind == "pcb" {
+        if let Some(refusal) =
+            crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, &path, "format upgrade")
+                .await?
+        {
+            return Ok(refusal);
+        }
+    }
+    // A footprint library is a directory of files; its version is each file's.
+    let probe = if kind == "fp" {
+        std::fs::read_dir(&path)?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|file| extension_is(file, "kicad_mod"))
+    } else {
+        Some(path.clone())
+    };
+    let before = probe.as_deref().and_then(declared_format_version);
+    let diagnostics = cli_ext::upgrade_file(&ctx.config.kicad_cli, kind, &path, force).await?;
+    let after = probe.as_deref().and_then(declared_format_version);
+    Ok(CallToolResult::json(&json!({
+        "path": path.to_str().unwrap_or(""),
+        "kind": match kind {
+            "sch" => "schematic",
+            "pcb" => "board",
+            "sym" => "symbol_library",
+            _ => "footprint_library",
+        },
+        "forced": force,
+        "format_version_before": before,
+        "format_version_after": after,
+        "changed": before != after,
+        "kicad_cli_output": diagnostics.trim()
+    })))
+}
+
+async fn handle_run_jobset(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let project = get_path(args, "project")?;
+    let jobset = get_path(args, "jobset")?;
+    if !extension_is(&project, "kicad_pro") || !project.is_file() {
+        return Ok(invalid_export_argument(
+            "project",
+            "must be an existing .kicad_pro file",
+        ));
+    }
+    if !extension_is(&jobset, "kicad_jobset") || !jobset.is_file() {
+        return Ok(invalid_export_argument(
+            "jobset",
+            "must be an existing .kicad_jobset file",
+        ));
+    }
+    let output_id = match args.get("output_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(id)) if !id.is_empty() && !id.starts_with('-') => {
+            Some(id.as_str())
+        }
+        Some(_) => {
+            return Ok(invalid_export_argument(
+                "output_id",
+                "must be a non-empty string that does not start with '-'",
+            ))
+        }
+    };
+    let stop_on_error = match optional_bool(args, "stop_on_error") {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    // kicad-cli runs in the project directory, so both paths are made
+    // absolute first: a relative one would otherwise be resolved twice.
+    let project = project
+        .canonicalize()
+        .with_context(|| format!("resolve project {}", project.display()))?;
+    let jobset = jobset
+        .canonicalize()
+        .with_context(|| format!("resolve jobset {}", jobset.display()))?;
+
+    let run = cli_ext::run_jobset(
+        &ctx.config.kicad_cli,
+        &project,
+        &jobset,
+        output_id,
+        stop_on_error,
+    )
+    .await?;
+    let log = cli_ext::strip_ansi(&run.stdout);
+    let diagnostics = cli_ext::strip_ansi(&run.stderr);
+    // kicad-cli exits 0 and prints nothing when the jobset defines no output.
+    // Without its summary line there is no evidence that any job ran, so this
+    // is not reported as success — and, since the line is English prose that
+    // another build could word differently, not as proof that nothing ran.
+    let Some((succeeded, failed)) = cli_ext::jobset_summary(&log) else {
+        let reason = "kicad-cli printed no job summary, so no job is known to have run: \
+                      the jobset may define no output (destination). Check the jobset's \
+                      output directory before re-running"
+            .to_string();
+        let mut message = format!("Jobset run not confirmed: {reason}.");
+        if !log.trim().is_empty() {
+            message.push_str(&format!(" kicad-cli output: {}", log.trim()));
+        }
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::HandlerError { reason },
+            message,
+        ));
+    };
+    Ok(CallToolResult::json(&json!({
+        "success": failed == 0,
+        "project": project.to_str().unwrap_or(""),
+        "jobset": jobset.to_str().unwrap_or(""),
+        "output_id": output_id,
+        "jobs_succeeded": succeeded,
+        "jobs_failed": failed,
+        "log": log.trim(),
+        "diagnostics": diagnostics.trim()
+    })))
 }
 
 #[cfg(test)]

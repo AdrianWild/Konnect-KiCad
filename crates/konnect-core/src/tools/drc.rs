@@ -121,6 +121,10 @@ pub(crate) async fn run(
         (Ok(sync), Ok(refill)) => (sync, refill),
         (Err(error), _) | (_, Err(error)) => return Ok(Err(error)),
     };
+    let all_track_errors = match option("all_track_errors") {
+        Ok(value) => value,
+        Err(error) => return Ok(Err(error)),
+    };
     // Refuse obvious publication errors before any live save/refill. Later
     // permission changes or filesystem races still need applied-state recovery.
     if let Some(output) = args["output"].as_str() {
@@ -178,7 +182,14 @@ pub(crate) async fn run(
     }
     // CLI refill is analysis-only. In synchronized mode the persisted IPC fill
     // is authoritative, so do not refill a second time in a different process.
-    let report = match cli::run_drc(&ctx.config.kicad_cli, board, refill && !sync).await {
+    let report = match cli::run_drc_with_options(
+        &ctx.config.kicad_cli,
+        board,
+        refill && !sync,
+        all_track_errors,
+    )
+    .await
+    {
         Ok(report) => report,
         Err(error) if sync => return Ok(Err(uncertain(board, "drc_after_save", error))),
         Err(error) => return Err(error),
@@ -831,6 +842,7 @@ mod tests {
                 name: "issue408-live-refill",
                 priority: 1,
                 connection: kiapi::board::types::ZoneConnectionStyle::ZcsFull,
+                extras: Default::default(),
             },
             net.netcode,
         );

@@ -36,7 +36,13 @@ pub fn tools() -> Vec<ToolDef> {
                     "schematic": { "type": "string", "description": "Path to .kicad_sch file" },
                     "output":    { "type": "string", "description": "Output SVG file path (directory used as output dir)" },
                     "black_and_white": { "type": "boolean", "description": "Render in black and white", "default": false },
-                    "theme": { "type": "string", "description": "KiCad colour theme name (optional)" }
+                    "theme": { "type": "string", "description": "KiCad colour theme name (optional)" },
+                    "exclude_drawing_sheet": { "type": "boolean", "default": false, "description": "Leave out the drawing sheet (border and title block)." },
+                    "no_background_color": { "type": "boolean", "default": false, "description": "Do not paint a background colour, whatever the theme says." },
+                    "draw_hop_over": { "type": "boolean", "default": false, "description": "Draw hop-overs where wires cross without connecting." },
+                    "drawing_sheet": { "type": "string", "description": "Path to a .kicad_wks drawing sheet that overrides the project's." },
+                    "variant": super::cli_ext::variant_schema(),
+                    "variables": super::cli_ext::variables_schema()
                 },
                 "required": ["schematic", "output"]
             }),
@@ -104,7 +110,13 @@ pub fn tools() -> Vec<ToolDef> {
                     "schematic": { "type": "string", "description": "Path to .kicad_sch file" },
                     "output":    { "type": "string", "description": "Output PDF file path" },
                     "black_and_white": { "type": "boolean", "description": "Render in black and white", "default": false },
-                    "all_sheets": { "type": "boolean", "description": "Include all hierarchical sheets; false exports page 1 only", "default": true }
+                    "all_sheets": { "type": "boolean", "description": "Include all hierarchical sheets; false exports page 1 only", "default": true },
+                    "exclude_drawing_sheet": { "type": "boolean", "default": false, "description": "Leave out the drawing sheet (border and title block)." },
+                    "no_background_color": { "type": "boolean", "default": false, "description": "Do not paint a background colour, whatever the theme says." },
+                    "draw_hop_over": { "type": "boolean", "default": false, "description": "Draw hop-overs where wires cross without connecting." },
+                    "drawing_sheet": { "type": "string", "description": "Path to a .kicad_wks drawing sheet that overrides the project's." },
+                    "variant": super::cli_ext::variant_schema(),
+                    "variables": super::cli_ext::variables_schema()
                 },
                 "required": ["schematic", "output"]
             }),
@@ -112,7 +124,9 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "generate_netlist",
-            "Generate a KiCAD netlist file from the schematic using kicad-cli.",
+            "Generate a netlist file from the schematic using kicad-cli, in KiCad's own format or \
+             for another tool: KiCad XML, SPICE (flat or with subcircuit models), CADSTAR, \
+             OrCAD PCB2, PADS or Allegro.",
             json!({
                 "type": "object",
                 "properties": {
@@ -120,9 +134,11 @@ pub fn tools() -> Vec<ToolDef> {
                     "output":    { "type": "string", "description": "Output .net file path" },
                     "format": {
                         "type": "string",
-                        "description": "Netlist format: 'kicad', 'orcadpcb2', 'cadstar', 'spice'",
+                        "enum": ["kicad", "kicadxml", "spice", "spicemodel", "cadstar", "orcadpcb2", "pads", "allegro", "kicadsexpr", "sexp", "xml", "orcad", "spice_model"],
+                        "description": "Netlist format. 'kicad' is KiCad's S-expression netlist; 'spice' is a simulation netlist and 'spicemodel' wraps the sheet as a .subckt. The older spellings 'kicadsexpr', 'sexp', 'xml', 'orcad' and 'spice_model' remain accepted.",
                         "default": "kicad"
-                    }
+                    },
+                    "variant": super::cli_ext::variant_schema()
                 },
                 "required": ["schematic", "output"]
             }),
@@ -220,9 +236,14 @@ async fn handle_export_svg(
 ) -> anyhow::Result<CallToolResult> {
     let sch_path = get_path(args, "schematic")?;
     let output_path = get_path(args, "output")?;
+    let extra = match super::cli_ext::schematic_plot_flags_from(args) {
+        Ok(extra) => extra,
+        Err(error) => return Ok(error),
+    };
     let options = cli::SchematicSvgOptions {
         black_and_white: args["black_and_white"].as_bool().unwrap_or(false),
         theme: args["theme"].as_str(),
+        extra: &extra,
     };
 
     // kicad-cli writes to an output directory and names the file <stem>.svg
@@ -276,6 +297,7 @@ async fn handle_render_png(
     let options = cli::SchematicSvgOptions {
         black_and_white: monochrome,
         theme: None,
+        extra: &[],
     };
     let svg_path =
         cli::export_schematic_svg(&ctx.config.kicad_cli, &sch_path, svg_dir.path(), &options)
@@ -497,9 +519,14 @@ async fn handle_export_pdf(
 ) -> anyhow::Result<CallToolResult> {
     let sch_path = get_path(args, "schematic")?;
     let output_path = get_path(args, "output")?;
+    let extra = match super::cli_ext::schematic_plot_flags_from(args) {
+        Ok(extra) => extra,
+        Err(error) => return Ok(error),
+    };
     let options = cli::SchematicPdfOptions {
         black_and_white: args["black_and_white"].as_bool().unwrap_or(false),
         all_sheets: args["all_sheets"].as_bool().unwrap_or(true),
+        extra,
     };
 
     if let Some(parent) = output_path.parent() {
@@ -523,15 +550,27 @@ async fn handle_generate_netlist(
     let output_path = get_path(args, "output")?;
     let format = args["format"].as_str().unwrap_or("kicad");
 
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    cli::export_netlist(&ctx.config.kicad_cli, &sch_path, &output_path, format).await?;
+    // Parsed before anything is created: a refused option must not leave an
+    // empty output directory behind.
+    let extra = match super::cli_ext::netlist_flags_from(args) {
+        Ok(extra) => extra,
+        Err(error) => return Ok(error),
+    };
+    cli::export_netlist_with_extra(
+        &ctx.config.kicad_cli,
+        &sch_path,
+        &output_path,
+        format,
+        &extra,
+    )
+    .await?;
+    // The export above published only a non-empty file written by this run.
+    let bytes = tokio::fs::metadata(&output_path).await?.len();
 
     Ok(CallToolResult::json(&json!({
         "exported": output_path.display().to_string(),
-        "format": format
+        "format": cli::netlist_format(format),
+        "bytes": bytes
     })))
 }
 

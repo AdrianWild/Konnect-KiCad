@@ -303,6 +303,162 @@ pub fn build_via(
     }
 }
 
+/// What kind of via to build. KiCad 10 distinguishes blind (one end on an
+/// outer layer) from buried (both ends inside); `Micro` is a laser via between
+/// adjacent layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViaKind {
+    Through,
+    Blind,
+    Buried,
+    Micro,
+}
+
+impl ViaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Through => "through",
+            Self::Blind => "blind",
+            Self::Buried => "buried",
+            Self::Micro => "micro",
+        }
+    }
+}
+
+/// Build a via spanning `span`, the board's copper layers from the via's
+/// first layer to its last, in stack order (two entries at least).
+///
+/// The same padstack rules as [`build_via`] apply: one `PST_NORMAL` copper
+/// entry keyed to the F.Cu sentinel, with the span carried by the drill's
+/// start and end layers.
+#[allow(clippy::too_many_arguments)]
+pub fn build_via_spanning(
+    net_name: &str,
+    net_code: i32,
+    x: f64,
+    y: f64,
+    drill_mm: f64,
+    size_mm: f64,
+    kind: ViaKind,
+    span: &[kiapi::board::types::BoardLayer],
+) -> kiapi::board::types::Via {
+    use kiapi::board::types::{BoardLayer, ViaType};
+    let mut via = build_via(net_name, net_code, x, y, drill_mm, size_mm);
+    let first = span.first().copied().unwrap_or(BoardLayer::BlFCu);
+    let last = span.last().copied().unwrap_or(BoardLayer::BlBCu);
+    if let Some(stack) = via.pad_stack.as_mut() {
+        stack.layers = span.iter().map(|layer| *layer as i32).collect();
+        if let Some(drill) = stack.drill.as_mut() {
+            drill.start_layer = first as i32;
+            drill.end_layer = last as i32;
+        }
+    }
+    via.r#type = match kind {
+        ViaKind::Through => ViaType::VtThrough,
+        ViaKind::Blind => ViaType::VtBlind,
+        ViaKind::Buried => ViaType::VtBuried,
+        ViaKind::Micro => ViaType::VtMicro,
+    } as i32;
+    via
+}
+
+/// How a copper pour treats copper islands not connected to its net.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IslandRemoval {
+    Always,
+    Never,
+    /// Remove islands smaller than this area, in mm².
+    BelowArea(f64),
+}
+
+/// A hatched (cross-hatch) fill instead of solid copper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HatchFill {
+    pub width_mm: f64,
+    pub gap_mm: f64,
+    pub orientation_deg: f64,
+}
+
+/// Optional pour settings beyond [`ZoneSpec`]'s required ones. The default is
+/// what `add_zone` has always produced.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZoneExtras {
+    /// Further copper layers the same outline is poured on.
+    pub additional_layers: Vec<String>,
+    pub thermal_gap_mm: Option<f64>,
+    pub thermal_spoke_width_mm: Option<f64>,
+    pub island: Option<IslandRemoval>,
+    pub hatch: Option<HatchFill>,
+}
+
+/// A rule area (keepout): an outline on one or more layers and what it
+/// prohibits inside.
+pub struct RuleAreaSpec<'a> {
+    pub layers: &'a [String],
+    pub points: &'a [(f64, f64)],
+    pub name: &'a str,
+    pub keepout_tracks: bool,
+    pub keepout_vias: bool,
+    pub keepout_pads: bool,
+    pub keepout_copper: bool,
+    pub keepout_footprints: bool,
+}
+
+fn closed_outline(points: &[(f64, f64)]) -> kiapi::common::types::PolySet {
+    kiapi::common::types::PolySet {
+        polygons: vec![kiapi::common::types::PolygonWithHoles {
+            outline: Some(kiapi::common::types::PolyLine {
+                nodes: points
+                    .iter()
+                    .map(|&(x, y)| kiapi::common::types::PolyLineNode {
+                        geometry: Some(kiapi::common::types::poly_line_node::Geometry::Point(
+                            vec2(x, y),
+                        )),
+                    })
+                    .collect(),
+                closed: true,
+            }),
+            holes: vec![],
+        }],
+    }
+}
+
+/// Build a rule-area `Zone` protobuf message for `create_items`.
+pub fn build_rule_area(spec: &RuleAreaSpec<'_>) -> kiapi::board::types::Zone {
+    use kiapi::board::types::{RuleAreaSettings, ZoneBorderSettings, ZoneBorderStyle, ZoneType};
+    kiapi::board::types::Zone {
+        id: None,
+        r#type: ZoneType::ZtRuleArea as i32,
+        layers: spec
+            .layers
+            .iter()
+            .map(|layer| layer_from_name(layer) as i32)
+            .collect(),
+        outline: Some(closed_outline(spec.points)),
+        name: spec.name.to_string(),
+        priority: 0,
+        filled: false,
+        filled_polygons: vec![],
+        border: Some(ZoneBorderSettings {
+            style: ZoneBorderStyle::ZbsDiagonalEdge as i32,
+            pitch: Some(distance(ZONE_BORDER_PITCH_MM)),
+        }),
+        locked: kiapi::common::types::LockedState::LsUnlocked as i32,
+        layer_properties: vec![],
+        settings: Some(kiapi::board::types::zone::Settings::RuleAreaSettings(
+            RuleAreaSettings {
+                keepout_copper: spec.keepout_copper,
+                keepout_vias: spec.keepout_vias,
+                keepout_tracks: spec.keepout_tracks,
+                keepout_pads: spec.keepout_pads,
+                keepout_footprints: spec.keepout_footprints,
+                ..Default::default()
+            },
+        )),
+        parent: None,
+    }
+}
+
 /// KiCad's default thermal-relief geometry. Kept as a constant because the
 /// S-expression fallback in `add_zone` writes the same numbers as
 /// `(thermal_gap …)` / `(thermal_bridge_width …)` — the two paths must produce
@@ -332,6 +488,8 @@ pub struct ZoneSpec<'a> {
     pub priority: u32,
     /// How the pour attaches to pads on its net.
     pub connection: kiapi::board::types::ZoneConnectionStyle,
+    /// Optional settings; `ZoneExtras::default()` changes nothing.
+    pub extras: ZoneExtras,
 }
 
 /// Build a copper `Zone` protobuf message for `create_items`.
@@ -343,9 +501,18 @@ pub struct ZoneSpec<'a> {
 /// hand KiCad a fill that ignores every clearance it knows about.
 pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zone {
     use kiapi::board::types::{
-        CopperZoneSettings, IslandRemovalMode, TeardropSettings, TeardropType,
+        CopperZoneSettings, HatchFillSettings, IslandRemovalMode, TeardropSettings, TeardropType,
         ThermalSpokeSettings, ZoneBorderSettings, ZoneBorderStyle, ZoneConnectionSettings,
-        ZoneFillMode, ZoneType,
+        ZoneFillMode, ZoneHatchFillBorderMode, ZoneType,
+    };
+    let extras = &spec.extras;
+    let (island_mode, min_island_area) = match extras.island {
+        None | Some(IslandRemoval::Always) => (IslandRemovalMode::IrmAlways, 0),
+        Some(IslandRemoval::Never) => (IslandRemovalMode::IrmNever, 0),
+        // KiCad stores the threshold in square internal units (nm²).
+        Some(IslandRemoval::BelowArea(mm2)) => {
+            (IslandRemovalMode::IrmArea, (mm2 * 1e12).round() as u64)
+        }
     };
 
     let outline = kiapi::common::types::PolySet {
@@ -370,8 +537,14 @@ pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zo
         connection: Some(ZoneConnectionSettings {
             zone_connection: spec.connection as i32,
             thermal_spokes: Some(ThermalSpokeSettings {
-                width: Some(distance(ZONE_THERMAL_RELIEF_MM)),
-                gap: Some(distance(ZONE_THERMAL_RELIEF_MM)),
+                width: Some(distance(
+                    extras
+                        .thermal_spoke_width_mm
+                        .unwrap_or(ZONE_THERMAL_RELIEF_MM),
+                )),
+                gap: Some(distance(
+                    extras.thermal_gap_mm.unwrap_or(ZONE_THERMAL_RELIEF_MM),
+                )),
                 angle: Some(kiapi::common::types::Angle {
                     value_degrees: 45.0,
                 }),
@@ -379,11 +552,24 @@ pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zo
         }),
         clearance: Some(distance(spec.clearance_mm)),
         min_thickness: Some(distance(spec.min_thickness_mm)),
-        island_mode: IslandRemovalMode::IrmAlways as i32,
-        min_island_area: 0,
-        fill_mode: ZoneFillMode::ZfmSolid as i32,
+        island_mode: island_mode as i32,
+        min_island_area,
+        fill_mode: if extras.hatch.is_some() {
+            ZoneFillMode::ZfmHatched
+        } else {
+            ZoneFillMode::ZfmSolid
+        } as i32,
         // Only read when fill_mode is ZFM_HATCHED.
-        hatch_settings: None,
+        hatch_settings: extras.hatch.map(|hatch| HatchFillSettings {
+            thickness: Some(distance(hatch.width_mm)),
+            gap: Some(distance(hatch.gap_mm)),
+            orientation: Some(kiapi::common::types::Angle {
+                value_degrees: hatch.orientation_deg,
+            }),
+            hatch_smoothing_ratio: 0.0,
+            hatch_hole_min_area_ratio: 0.3,
+            border_mode: ZoneHatchFillBorderMode::ZhfbmUseMinZoneThickness as i32,
+        }),
         net: Some(net(spec.net_name, net_code)),
         teardrop: Some(TeardropSettings {
             r#type: TeardropType::TdtNone as i32,
@@ -393,7 +579,10 @@ pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zo
     kiapi::board::types::Zone {
         id: None, // KiCAD assigns the ID
         r#type: ZoneType::ZtCopper as i32,
-        layers: vec![layer_from_name(spec.layer) as i32],
+        layers: std::iter::once(spec.layer)
+            .chain(extras.additional_layers.iter().map(String::as_str))
+            .map(|layer| layer_from_name(layer) as i32)
+            .collect(),
         outline: Some(outline),
         name: spec.name.to_string(),
         priority: spec.priority,
@@ -766,6 +955,7 @@ pub(crate) mod tests {
                 name: "ground pour",
                 priority: 2,
                 connection: ZoneConnectionStyle::ZcsFull,
+                extras: Default::default(),
             },
             7,
         );
@@ -839,6 +1029,7 @@ pub(crate) mod tests {
                 name: "",
                 priority: 0,
                 connection: kiapi::board::types::ZoneConnectionStyle::ZcsThermal,
+                extras: Default::default(),
             },
             1,
         );
@@ -862,6 +1053,7 @@ pub(crate) mod tests {
                     name: "",
                     priority: 0,
                     connection: kiapi::board::types::ZoneConnectionStyle::ZcsThermal,
+                    extras: Default::default(),
                 },
                 1,
             );

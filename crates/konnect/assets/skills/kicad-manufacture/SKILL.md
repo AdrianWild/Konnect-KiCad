@@ -159,8 +159,18 @@ or filename choices:
 ```
 export_gerber(board, output_dir, layers?, drill_file?)
 export_bom(schematic, output, format?, fields?, group_by?, labels?, exclude_dnp?)
-export_position_file(board, output, format?, side?, units?)
+export_position_file(board, output, format?, side?, units?, exclude_dnp?, smd_only?)
+export_drill(board, output_dir, format?, generate_map?, generate_report?)
+get_board_statistics(board)
 ```
+
+`export_drill` is the tool for a drill map, a drill report, Gerber-format drill
+or a non-default origin; `export_gerber`'s bundled drill step writes plain
+Excellon only. `get_board_statistics` returns KiCad's own board size, component,
+pad, via and hole counts for a quote or a sanity check. `export_3d` writes STEP,
+GLB, STL and the other 3-D formats, with copper and silkscreen when asked. A
+design variant is selected with `variant` on the exporters that accept it. When
+the project keeps a KiCad jobset, `run_jobset` runs it and reports each job.
 
 Apply the same fresh-destination and artifact acceptance gate. A manual sequence
 does not lower the evidence requirement.

@@ -484,3 +484,14 @@ Dimension format: `LxW` in mm (body dimensions, not pad-to-pad).
 10. **Load toolsets first** — check `get_active_toolsets()` and load `library` before starting
 11. **Use layer-scoped graphic edits deliberately** — `replace` and `delete` affect every
     supported primitive on the selected layer
+
+## Editing parts that already exist
+
+The `library_edit` toolset changes existing parts without recreating them:
+`add_footprint_pad` and `delete_footprint_pad` for pads (a pad can carry a
+fabrication property such as test point or local fiducial, and its own
+mask and paste margins), `delete_footprint`, `edit_symbol_properties` for a
+symbol's reference prefix, value, footprint, datasheet, description, keywords
+and footprint filters, and `copy_symbol` to start a project library from a
+stock part. `export_symbol_svg` and `export_footprint_svg` plot the result so
+it can be looked at.

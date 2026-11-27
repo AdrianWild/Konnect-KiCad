@@ -479,7 +479,7 @@ callable tools, the fix is to make the *first* listing complete:
 ```
 
 in `konnect.toml` in the working directory, or a `settings.json` beside the binary. Every toolset is then loaded at
-startup, so `tools/list` carries all 235 tools from the first call.
+startup, so `tools/list` carries all 278 tools from the first call.
 
 It is off by default because it costs what the router exists to save: roughly
 25K tokens per listing instead of ~2K. Turn it on only if your client needs it.
@@ -529,6 +529,52 @@ reviewed by Konnect; inspect it and configure its executable path before use.
 A native compact tool-surface mode and MCP tool-directory resource are planned
 in the [client compatibility roadmap](../ROADMAP.md#4-client-compatibility),
 but are not available yet.
+
+## Custom DRC rules have no effect
+
+KiCad ignores the whole `.kicad_dru` when one rule in it does not parse, and
+says nothing: DRC runs, exits 0 and reports only the built-in checks. Call
+`list_custom_drc_rules`. `kicad_accepts_file: false` confirms it, and
+`rejected_rules` names the rules to fix or delete. `set_custom_drc_rule`
+refuses a rule KiCad rejects, so this state comes from a hand-edited file or
+from a rule written before the check existed.
+
+`kicad_accepts_file: null` means the check could not run because kicad-cli was
+not usable; see ["kicad-cli not found"](#kicad-cli-not-found).
+
+## A new trace or via is on the wrong net
+
+`route_trace`, `route_path`, `route_arc` and `add_via` report the net the
+board holds after the commit. When the response carries `requested_net` and a
+`warning`, KiCad put the copper on another net because it touches copper of
+that net. The coordinates are almost always the mistake: delete the item
+(`delete_trace` / `delete_via`) and route it clear of the other net.
+
+## `set_text_variables` refuses while KiCad is open
+
+Text variables belong to the project. The full KiCad application serves them
+over its API; the standalone PCB editor does not. When a KiCad that does not
+serve them holds the board, Konnect will not edit the `.kicad_pro` underneath
+it, because KiCad's next save would discard the change. Set the variables in
+KiCad (File > Project Setup > Text Variables), or close the board and retry.
+
+## "ngspice was not found"
+
+`run_spice_simulation` needs an `ngspice` executable; KiCad bundles the
+simulator only as a library for its own GUI. Install it (`brew install
+ngspice`, `apt install ngspice`, or the Windows build from
+ngspice.sourceforge.io) or pass `ngspice_path`.
+
+If ngspice runs and every AC result is zero, the circuit has no source with an
+AC magnitude: use a `Simulation_SPICE:VSIN` source rather than `VDC`. If
+ngspice reports a singular matrix, check that one net is named `GND` or `0`.
+
+## A blind or buried via is refused
+
+The via's kind must match its span: through joins F.Cu and B.Cu, blind exactly
+one of them, buried neither. `start_layer` must be above `end_layer`, and both
+must be enabled copper layers of the board — the refusal lists the board's
+copper layers.
 
 ## Plugin doesn't appear in KiCAD
 

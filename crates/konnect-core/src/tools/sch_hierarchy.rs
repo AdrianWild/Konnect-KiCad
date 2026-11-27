@@ -26,6 +26,20 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn tools() -> Vec<ToolDef> {
+    let mut tools = base_tools();
+    // The title block tools sit right after the page-size tool: both edit the
+    // sheet file's header. Anchored on the name, not an index.
+    let after_page = tools
+        .iter()
+        .position(|tool| tool.name == "set_schematic_page")
+        .map_or(tools.len(), |index| index + 1);
+    for (offset, tool) in super::sch_title_block::tools().into_iter().enumerate() {
+        tools.insert(after_page + offset, tool);
+    }
+    tools
+}
+
+fn base_tools() -> Vec<ToolDef> {
     vec![
         tool!(
             "create_schematic",

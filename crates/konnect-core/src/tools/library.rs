@@ -421,6 +421,46 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_get_symbol_info(args, ctx).await }
         ),
+        tool!(
+            "export_symbol_svg",
+            "Plot symbols from a .kicad_sym library to SVG with kicad-cli — one file per symbol \
+             unit — so a symbol can be looked at before it is placed, or a newly created one \
+             checked. Name one `symbol` or omit it to plot the whole library.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to the .kicad_sym library file" },
+                    "output_dir": { "type": "string", "description": "Directory to write the SVG files into" },
+                    "symbol": { "type": "string", "description": "Symbol name within the library. Omit to plot every symbol." },
+                    "theme": { "type": "string", "description": "Colour theme name. Default: the symbol editor's theme." },
+                    "black_and_white": { "type": "boolean", "default": false, "description": "Plot in black and white." },
+                    "include_hidden_pins": { "type": "boolean", "default": false, "description": "Also draw hidden pins." },
+                    "include_hidden_fields": { "type": "boolean", "default": false, "description": "Also draw hidden fields." }
+                },
+                "required": ["library_path", "output_dir"]
+            }),
+            |args, ctx| async move { handle_export_symbol_svg(args, ctx).await }
+        ),
+        tool!(
+            "export_footprint_svg",
+            "Plot footprints from a .pretty library directory to SVG with kicad-cli — one file \
+             per footprint — so a footprint's pads, silkscreen and courtyard can be looked at \
+             before it is placed, or a newly created one checked. Name one `footprint` or omit \
+             it to plot the whole library.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "library_path": { "type": "string", "description": "Path to the .pretty footprint library directory" },
+                    "output_dir": { "type": "string", "description": "Directory to write the SVG files into" },
+                    "footprint": { "type": "string", "description": "Footprint name within the library (no .kicad_mod extension). Omit to plot every footprint." },
+                    "layers": { "type": "array", "items": { "type": "string" }, "description": "Layer names to plot, e.g. ['F.Cu', 'F.SilkS', 'F.CrtYd']. Omit for KiCad's default set." },
+                    "theme": { "type": "string", "description": "Colour theme name. Default: the footprint editor's theme." },
+                    "black_and_white": { "type": "boolean", "default": false, "description": "Plot in black and white." }
+                },
+                "required": ["library_path", "output_dir"]
+            }),
+            |args, ctx| async move { handle_export_footprint_svg(args, ctx).await }
+        ),
     ];
     // Grouped after `create_footprint` so the footprint-editing tools read as
     // one family in `tools/list`. Anchored on that tool's name rather than a
@@ -5029,6 +5069,80 @@ async fn handle_search_footprints(
 }
 
 // ─── get_symbol_info (moved from verification toolset) ───────────────────────
+
+async fn handle_export_symbol_svg(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let library = get_path(args, "library_path")?;
+    let output_dir = get_path(args, "output_dir")?;
+    let is_symbol_library = library
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("kicad_sym"));
+    if !is_symbol_library || !library.is_file() {
+        return Ok(super::invalid_arg(
+            "library_path",
+            "must be an existing .kicad_sym file",
+        ));
+    }
+    let flags = match super::cli_ext::symbol_svg_flags_from(args) {
+        Ok(flags) => flags,
+        Err(error) => return Ok(error),
+    };
+    let files = super::cli_ext::export_library_svg(
+        &ctx.config.kicad_cli,
+        "sym",
+        &library,
+        &output_dir,
+        &flags,
+    )
+    .await?;
+    Ok(library_svg_result(&library, &output_dir, &files))
+}
+
+async fn handle_export_footprint_svg(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let library = get_path(args, "library_path")?;
+    let output_dir = get_path(args, "output_dir")?;
+    if !library.is_dir() {
+        return Ok(super::invalid_arg(
+            "library_path",
+            "must be an existing .pretty footprint library directory",
+        ));
+    }
+    let flags = match super::cli_ext::footprint_svg_flags_from(args) {
+        Ok(flags) => flags,
+        Err(error) => return Ok(error),
+    };
+    let files = super::cli_ext::export_library_svg(
+        &ctx.config.kicad_cli,
+        "fp",
+        &library,
+        &output_dir,
+        &flags,
+    )
+    .await?;
+    Ok(library_svg_result(&library, &output_dir, &files))
+}
+
+fn library_svg_result(library: &Path, output_dir: &Path, files: &[PathBuf]) -> CallToolResult {
+    let mut names = files
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    CallToolResult::json(&json!({
+        "success": true,
+        "library": library.display().to_string(),
+        "output_dir": output_dir.display().to_string(),
+        "count": names.len(),
+        "files": names
+    }))
+}
 
 async fn handle_get_symbol_info(
     args: &serde_json::Value,

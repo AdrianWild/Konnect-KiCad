@@ -34,9 +34,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "sch_components",
-        description: "Add, edit, move, rotate, and delete schematic symbols",
+        description: "Add, edit, move, rotate, mirror, and delete schematic symbols; set DNP / BOM / board / simulation flags",
         category: "schematic",
-        tool_count: 18,
+        tool_count: 20,
     },
     ToolsetMeta {
         name: "sch_wiring",
@@ -63,22 +63,28 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
         tool_count: 12,
     },
     ToolsetMeta {
-        name: "sch_export",
-        description: "Export schematic to SVG/PDF/PNG/netlist, run ERC, and synchronize a live PCB",
+        name: "sch_drawing",
+        description: "Schematic graphics (rectangles, circles, arcs, polylines), text boxes, net-class directive labels, bus aliases, and renaming a net's labels",
         category: "schematic",
-        tool_count: 10,
+        tool_count: 5,
+    },
+    ToolsetMeta {
+        name: "sch_export",
+        description: "Export schematic to SVG/PDF/PNG/netlist, run ERC, run a SPICE simulation with ngspice, and synchronize a live PCB",
+        category: "schematic",
+        tool_count: 11,
     },
     ToolsetMeta {
         name: "sch_hierarchy",
-        description: "Sheet files and hierarchical sheets: create a schematic file and set its page size, add/edit/move/delete/duplicate a sheet, hierarchy and page-numbering queries, import/add/edit/delete sheet pins, pin/label sync validation",
+        description: "Sheet files and hierarchical sheets: create a schematic file and set its page size and title block, add/edit/move/delete/duplicate a sheet, hierarchy and page-numbering queries, import/add/edit/delete sheet pins, pin/label sync validation",
         category: "schematic",
-        tool_count: 14,
+        tool_count: 16,
     },
     ToolsetMeta {
         name: "pcb_board",
-        description: "Board outline, layers, zones, mounting holes, board text, SVG logo import",
+        description: "Board outline and graphics on any layer (lines, arcs, circles, polygons), layers, copper pours with fill settings, mounting holes, board text, SVG logo import, PCB title block, text variables, grid and drill origins",
         category: "pcb",
-        tool_count: 13,
+        tool_count: 20,
     },
     ToolsetMeta {
         name: "pcb_components",
@@ -88,9 +94,15 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "pcb_routing",
-        description: "Traces, vias, copper pours, net classes, differential pairs, and strict Specctra SES import",
+        description: "Traces (straight, arc, multi-point path), vias (through, blind, buried, micro), per-net routed length, net classes, differential pairs, and strict Specctra SES import",
         category: "pcb",
-        tool_count: 15,
+        tool_count: 20,
+    },
+    ToolsetMeta {
+        name: "pcb_zones",
+        description: "Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts)",
+        category: "pcb",
+        tool_count: 4,
     },
     ToolsetMeta {
         name: "placement",
@@ -100,15 +112,21 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "pcb_export",
-        description: "Gerber, PDF, SVG, 3D model, BOM, Specctra DSN, pick-and-place, DRC, DXF/GenCAD/IPC-2581/ODB++",
+        description: "Gerber, drill, PDF, SVG, 3D model, BOM, Specctra DSN, pick-and-place, DRC, DXF/GenCAD/IPC-2581/ODB++, board statistics, foreign-board import, jobsets, file-format upgrade",
         category: "pcb",
-        tool_count: 14,
+        tool_count: 19,
     },
     ToolsetMeta {
         name: "library",
-        description: "Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models",
+        description: "Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models, plot symbols and footprints to SVG",
         category: "library",
-        tool_count: 17,
+        tool_count: 19,
+    },
+    ToolsetMeta {
+        name: "library_edit",
+        description: "Edit existing library parts: delete a footprint, add or remove a pad (with fabrication property and mask/paste margins), edit a symbol's properties, copy a symbol between libraries",
+        category: "library",
+        tool_count: 5,
     },
     ToolsetMeta {
         name: "integration",
@@ -118,9 +136,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "verification",
-        description: "DRC, design rules, layer constraints, clearance checks, KiCAD UI control (ERC is in sch_export)",
+        description: "DRC, markers in KiCad's DRC panel, design rules, custom DRC rules (length, skew, diff-pair, via count, disallow), DRC/ERC severities, layer constraints, clearance checks, KiCAD UI control (ERC is in sch_export)",
         category: "verification",
-        tool_count: 10,
+        tool_count: 15,
     },
     ToolsetMeta {
         name: "config",
@@ -179,16 +197,32 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         "sch_bus" => Some(sch_bus::tools()),
         "sch_analysis" => Some(sch_analysis::tools()),
         "sch_batch" => Some(sch_batch::tools()),
-        "sch_export" => Some(sch_export::tools()),
+        "sch_drawing" => Some(sch_drawing::tools()),
+        "sch_export" => {
+            let mut tools = sch_export::tools();
+            tools.extend(simulation::tools());
+            Some(tools)
+        }
         "sch_hierarchy" => Some(sch_hierarchy::tools()),
-        "pcb_board" => Some(pcb_board::tools()),
+        "pcb_board" => {
+            let mut tools = pcb_board::tools();
+            tools.extend(pcb_live_state::board_tools());
+            Some(tools)
+        }
         "pcb_components" => Some(pcb_components::tools()),
         "pcb_routing" => Some(pcb_routing::tools()),
+        "pcb_zones" => Some(pcb_zones::tools()),
         "placement" => Some(placement::tools()),
         "pcb_export" => Some(pcb_export::tools()),
         "library" => Some(library::tools()),
+        "library_edit" => Some(library_edit::tools()),
         "integration" => Some(integration::tools()),
-        "verification" => Some(verification::tools()),
+        "verification" => {
+            let mut tools = verification::tools();
+            tools.extend(pcb_live_state::verification_tools());
+            tools.extend(drc_rules::tools());
+            Some(tools)
+        }
         "config" => Some(config::tools()),
         "design_review" => Some(design_review::tools()),
         "templates" => Some(templates::tools()),

@@ -221,20 +221,22 @@ First PR from a fork? CI workflows may sit at "waiting for approval" until a
 maintainer approves the run — that's a GitHub setting for first-time contributors,
 not a failure on your part.
 
-## Contributor License Agreement
+## License of contributions
 
-Konnect is dual-licensed: AGPL-3.0 for the community, with commercial licenses
-available for organizations that can't comply with the AGPL (see
-[COMMERCIAL.md](COMMERCIAL.md)). To make that possible, the project must be able to
-relicense contributed code.
+Konnect is licensed under the AGPL-3.0 only. By submitting a contribution, you
+agree that:
 
-By submitting a contribution, you agree that:
+1. You have the right to submit the work.
+2. Your contribution is licensed under the AGPL-3.0, the same license as the
+   rest of the project.
 
-1. You have the right to submit the work under the project's licenses.
-2. You grant the project maintainer a perpetual, worldwide, non-exclusive,
-   royalty-free, irrevocable license to use, reproduce, modify, distribute, and
-   sublicense your contribution — including under licenses other than the AGPL.
-3. Your contribution remains available to the community under the AGPL-3.0.
+There is no contributor license agreement and no relicensing: contributions
+come in under the license the project goes out under.
 
-If you can't agree to these terms, please open an issue describing the change
-instead of a pull request — reimplementations from descriptions are fine.
+## Versions and the changelog
+
+Releases are versioned by date (`YYYY.M.D`, e.g. `2026.11.26`); the rules and
+the reasons are in [docs/TESTING_AND_RELEASE.md](docs/TESTING_AND_RELEASE.md#versioning).
+A change that users can observe adds a line to the top section of
+[CHANGELOG.md](CHANGELOG.md), and a changed or removed argument also gets an
+entry in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).

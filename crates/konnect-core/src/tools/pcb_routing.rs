@@ -88,6 +88,55 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
+            "route_arc",
+            "Route one curved trace (arc) on a copper layer via KiCAD IPC, through three \
+             points: start, a point on the arc, and end. Use it for a rounded corner between \
+             two straight segments or an RF bend. The three points must not lie on one line. \
+             Returns the arc as KiCad reported it back, with its length.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string" },
+                    "net_name": { "type": "string" },
+                    "layer": { "type": "string", "description": "Copper layer, e.g. 'F.Cu'" },
+                    "x1": { "type": "number", "description": "Start X in mm" },
+                    "y1": { "type": "number", "description": "Start Y in mm" },
+                    "mid_x": { "type": "number", "description": "X of a point on the arc between start and end" },
+                    "mid_y": { "type": "number", "description": "Y of that point" },
+                    "x2": { "type": "number", "description": "End X in mm" },
+                    "y2": { "type": "number", "description": "End Y in mm" },
+                    "width": { "type": "number", "exclusiveMinimum": 0, "default": 0.25, "description": "Track width in mm" }
+                },
+                "required": ["board", "net_name", "layer", "x1", "y1", "mid_x", "mid_y", "x2", "y2"]
+            }),
+            |args, ctx| async move { handle_route_arc(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
+            "route_path",
+            "Route a multi-segment trace through a list of points on one copper layer, as a \
+             single KiCad undo step: one straight segment between each consecutive pair. Use \
+             it instead of repeated `route_trace` calls to lay a whole run with its corners. \
+             Returns every segment as KiCad reported it back, with the total length.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string" },
+                    "net_name": { "type": "string" },
+                    "layer": { "type": "string", "description": "Copper layer, e.g. 'F.Cu'" },
+                    "points": {
+                        "type": "array", "minItems": 2,
+                        "description": "Path vertices in order as [{x, y}], in mm",
+                        "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] }
+                    },
+                    "width": { "type": "number", "exclusiveMinimum": 0, "default": 0.25, "description": "Track width in mm" }
+                },
+                "required": ["board", "net_name", "layer", "points"]
+            }),
+            |args, ctx| async move { handle_route_path(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
             "route_pad_to_pad",
             "Route a direct trace between two pads of named components (L-bend routing) via KiCAD IPC.",
             json!({
@@ -109,7 +158,11 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "add_via",
-            "Add a through-hole via at a given position and assign it to a net via KiCAD IPC.",
+            "Add a via at a given position and assign it to a net via KiCAD IPC. A through via \
+             (F.Cu to B.Cu) by default; set `via_type` with `start_layer` and `end_layer` for a \
+             blind via (one end on an outer layer), a buried via (both ends on inner layers) \
+             or a micro via. The layers must be enabled copper layers of the board, start \
+             above end. A non-through via is returned as KiCad reported it back.",
             json!({
                 "type": "object",
                 "properties": {
@@ -118,7 +171,10 @@ pub fn tools() -> Vec<ToolDef> {
                     "x":         { "type": "number" },
                     "y":         { "type": "number" },
                     "drill":     { "type": "number", "description": "Drill diameter in mm", "default": 0.4 },
-                    "pad_size":  { "type": "number", "description": "Via pad diameter in mm", "default": 0.8 }
+                    "pad_size":  { "type": "number", "description": "Via pad diameter in mm", "default": 0.8 },
+                    "via_type":  { "type": "string", "enum": ["through", "blind", "buried", "micro"], "default": "through", "description": "Kind of via. Anything but 'through' needs start_layer and end_layer." },
+                    "start_layer": { "type": "string", "description": "Upper copper layer of the via, e.g. 'F.Cu' or 'In1.Cu'" },
+                    "end_layer": { "type": "string", "description": "Lower copper layer of the via, e.g. 'In2.Cu' or 'B.Cu'" }
                 },
                 "required": ["board", "net_name", "x", "y"]
             }),
@@ -197,6 +253,58 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
+            "query_vias",
+            "List the vias on the live board, optionally filtered by net: UUID, net, position, \
+             drill and pad diameter, via type (through / blind / buried / micro) and the layer \
+             span. The UUID is what `delete_via` takes. `drill` is null when KiCad's IPC states \
+             none for that via (it reports -1 for some vias whose saved file does carry a \
+             drill). Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb file open in KiCad" },
+                    "net_name": { "type": "string", "description": "Only vias on this net" }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { handle_query_vias(args, ctx).await }
+        ),
+        tool!(
+            "delete_via",
+            "Delete one observed via by UUID via KiCad IPC. Refuses a UUID that is not a via \
+             on the requested board before anything is deleted, and reports the observed \
+             preimage only after read-back proves the via is gone. Zones are not refilled; \
+             call `refill_zones` afterwards if a pour surrounded it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb file open in KiCad" },
+                    "uuid": { "type": "string", "description": "UUID of the via, from `query_vias`" }
+                },
+                "required": ["board", "uuid"]
+            }),
+            |args, ctx| async move { handle_delete_via(args, ctx).await }
+        ),
+        tool!(
+            "get_net_lengths",
+            "Measure routed copper per net on the live board: total track length (straight \
+             segments plus arcs, measured along the arc), segment and arc counts, via count \
+             and the layers used. For length matching, differential-pair skew and spotting \
+             unrouted nets (a net with pads but zero length). Via barrel height and pad-to-pad \
+             distance inside a pad are not included, so compare nets with each other rather \
+             than against KiCad's length tuner to the last micron. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb file open in KiCad" },
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Exact net names to report. Omit for every net that has routed copper." },
+                    "name_contains": { "type": "string", "description": "Only nets whose name contains this text, e.g. 'USB_D' or 'DDR_DQ'." }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { handle_get_net_lengths(args, ctx).await }
+        ),
+        tool!(
             "get_nets_list",
             "Return all nets defined on the PCB via KiCAD IPC.",
             json!({
@@ -252,7 +360,12 @@ pub fn tools() -> Vec<ToolDef> {
                     "clearance":    { "type": "number", "description": "Clearance in mm", "default": 0.2 },
                     "trace_width":  { "type": "number", "description": "Default trace width in mm", "default": 0.25 },
                     "via_drill":    { "type": "number", "description": "Via drill diameter in mm", "default": 0.4 },
-                    "via_diameter": { "type": "number", "description": "Via pad diameter in mm", "default": 0.8 }
+                    "via_diameter": { "type": "number", "description": "Via pad diameter in mm", "default": 0.8 },
+                    "diff_pair_width": { "type": "number", "exclusiveMinimum": 0, "description": "Differential-pair track width in mm. Omit to inherit the Default class's." },
+                    "diff_pair_gap": { "type": "number", "exclusiveMinimum": 0, "description": "Differential-pair gap in mm" },
+                    "diff_pair_via_gap": { "type": "number", "exclusiveMinimum": 0, "description": "Gap between the two vias of a differential pair in mm" },
+                    "microvia_diameter": { "type": "number", "exclusiveMinimum": 0, "description": "Micro-via pad diameter in mm" },
+                    "microvia_drill": { "type": "number", "exclusiveMinimum": 0, "description": "Micro-via drill in mm" }
                 },
                 "required": ["board", "name"]
             }),
@@ -455,14 +568,224 @@ async fn handle_route_trace(
     };
     let width = args["width"].as_f64().unwrap_or(0.25);
 
+    let board = get_path(args, "board")?;
     let net_ipc = net_name.clone();
     let layer_ipc = layer.clone();
-    ipc!(ctx, args, |c| c
-        .add_track(&net_ipc, &layer_ipc, width, x1, y1, x2, y2));
-    Ok(CallToolResult::json(&json!({
-        "net": net_name, "layer": layer, "width": width,
-        "from": { "x": x1, "y": y1 }, "to": { "x": x2, "y": y2 }
-    })))
+    let mut created = match super::pcb_zones::on_live_board(ctx, &board, move |c, document| {
+        c.add_track_path_in(document, &net_ipc, &layer_ipc, width, &[(x1, y1), (x2, y2)])
+    })
+    .await?
+    {
+        Ok(value) => value,
+        Err(refusal) => return Ok(refusal),
+    };
+    // Answered with the segment as the board holds it after the commit.
+    let Some(track) = created.pop() else {
+        return Ok(super::pcb_zones::not_confirmed(&board, "route_trace"));
+    };
+    let mut body = json!({
+        "net": track.net_name, "layer": track.layer, "width": track.width,
+        "from": { "x": track.start.x, "y": track.start.y },
+        "to": { "x": track.end.x, "y": track.end.y },
+        "uuid": track.uuid
+    });
+    note_net_reassignment(&mut body, &net_name, &track.net_name);
+    Ok(CallToolResult::json(&body))
+}
+
+/// KiCad gives new copper the net of a pad it touches. When that differs from
+/// the net asked for, say so: the item exists, on a net the caller did not
+/// name, and is very likely a short in the making.
+fn note_net_reassignment(body: &mut serde_json::Value, requested: &str, observed: &str) {
+    if requested != observed {
+        body["requested_net"] = json!(requested);
+        body["warning"] = json!(format!(
+            "KiCad placed this on net '{observed}', not the requested '{requested}': it touches \
+             copper of that net. Check the coordinates — this is usually a short."
+        ));
+    }
+}
+
+/// Track width in mm: the default when omitted, an error when present and not
+/// a positive number.
+fn width_arg(args: &serde_json::Value) -> Result<f64, CallToolResult> {
+    match args.get("width") {
+        None | Some(serde_json::Value::Null) => Ok(0.25),
+        Some(value) => value
+            .as_f64()
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .ok_or_else(|| crate::tools::invalid_arg("width", "expected a positive number of mm")),
+    }
+}
+
+/// A copper layer name this build can represent.
+fn copper_layer_arg(args: &serde_json::Value, field: &str) -> Result<String, CallToolResult> {
+    let layer = require_str(args, field)?;
+    if !layer.ends_with(".Cu") || konnect_ipc::builders::try_layer_from_name(layer).is_err() {
+        return Err(crate::tools::invalid_arg(
+            field,
+            &format!("'{layer}' is not a copper layer (F.Cu, In1.Cu … B.Cu)"),
+        ));
+    }
+    Ok(layer.to_string())
+}
+
+async fn handle_route_arc(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    let net_name = match require_str(args, "net_name") {
+        Ok(v) => v.to_string(),
+        Err(e) => return Ok(e),
+    };
+    let layer = match copper_layer_arg(args, "layer") {
+        Ok(layer) => layer,
+        Err(error) => return Ok(error),
+    };
+    let mut coordinates = [0.0_f64; 6];
+    for (slot, field) in coordinates
+        .iter_mut()
+        .zip(["x1", "y1", "mid_x", "mid_y", "x2", "y2"])
+    {
+        match require_f64(args, field) {
+            Ok(value) if value.is_finite() => *slot = value,
+            Ok(_) => return Ok(crate::tools::invalid_arg(field, "expected a finite number")),
+            Err(error) => return Ok(error),
+        }
+    }
+    let [x1, y1, mid_x, mid_y, x2, y2] = coordinates;
+    let width = match width_arg(args) {
+        Ok(width) => width,
+        Err(error) => return Ok(error),
+    };
+    // Three points on one line (or two of them equal) describe no arc.
+    let cross = (mid_x - x1) * (y2 - y1) - (mid_y - y1) * (x2 - x1);
+    if cross.abs() < 1e-9 {
+        return Ok(crate::tools::invalid_arg(
+            "mid_x",
+            "start, mid and end lie on one line, which is not an arc; use route_trace for a straight segment",
+        ));
+    }
+
+    let (net_ipc, layer_ipc) = (net_name.clone(), layer.clone());
+    let created = match super::pcb_zones::on_live_board(ctx, &board, move |c, document| {
+        c.add_track_arc_in(
+            document,
+            &net_ipc,
+            &layer_ipc,
+            width,
+            (x1, y1),
+            (mid_x, mid_y),
+            (x2, y2),
+        )
+    })
+    .await?
+    {
+        Ok(value) => value,
+        Err(refusal) => return Ok(refusal),
+    };
+    let Some(arc) = created else {
+        return Ok(super::pcb_zones::not_confirmed(&board, "route_arc"));
+    };
+    let mut body = json!({
+        "source": "ipc",
+        "uuid": arc.uuid,
+        "net": arc.net_name,
+        "layer": arc.layer,
+        "width": arc.width,
+        "from": { "x": arc.start.x, "y": arc.start.y },
+        "mid": { "x": arc.mid.x, "y": arc.mid.y },
+        "to": { "x": arc.end.x, "y": arc.end.y },
+        "length_mm": (arc.length_mm() * 1e6).round() / 1e6
+    });
+    note_net_reassignment(&mut body, &net_name, &arc.net_name);
+    Ok(CallToolResult::json(&body))
+}
+
+async fn handle_route_path(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    let net_name = match require_str(args, "net_name") {
+        Ok(v) => v.to_string(),
+        Err(e) => return Ok(e),
+    };
+    let layer = match copper_layer_arg(args, "layer") {
+        Ok(layer) => layer,
+        Err(error) => return Ok(error),
+    };
+    let points = match super::pcb_zones::points_arg(args, "points") {
+        Ok(points) => points,
+        Err(error) => return Ok(error),
+    };
+    if points.len() < 2 {
+        return Ok(crate::tools::invalid_arg(
+            "points",
+            "a path needs at least 2 points",
+        ));
+    }
+    if let Some(index) = points.windows(2).position(|pair| {
+        (pair[0].0 - pair[1].0).abs() < 1e-9 && (pair[0].1 - pair[1].1).abs() < 1e-9
+    }) {
+        return Ok(crate::tools::invalid_arg(
+            &format!("points[{}]", index + 1),
+            "repeats the previous point, which would make a zero-length segment",
+        ));
+    }
+    let width = match width_arg(args) {
+        Ok(width) => width,
+        Err(error) => return Ok(error),
+    };
+
+    let expected = points.len() - 1;
+    let (net_ipc, layer_ipc) = (net_name.clone(), layer.clone());
+    let created = match super::pcb_zones::on_live_board(ctx, &board, move |c, document| {
+        c.add_track_path_in(document, &net_ipc, &layer_ipc, width, &points)
+    })
+    .await?
+    {
+        Ok(value) => value,
+        Err(refusal) => return Ok(refusal),
+    };
+    if created.len() != expected {
+        let reason = format!(
+            "KiCad reported {} created segment(s) for a path of {expected}",
+            created.len()
+        );
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::MutationOutcomeUncertain {
+                operation: "route_path".to_string(),
+                path: board.display().to_string(),
+                reason: reason.clone(),
+            },
+            format!("route_path: {reason}. Query the net's traces before retrying."),
+        ));
+    }
+    let length: f64 = created
+        .iter()
+        .map(|t| ((t.end.x - t.start.x).powi(2) + (t.end.y - t.start.y).powi(2)).sqrt())
+        .sum();
+    let segments: Vec<serde_json::Value> = created
+        .iter()
+        .map(|t| {
+            json!({
+                "uuid": t.uuid, "net": t.net_name, "layer": t.layer, "width": t.width,
+                "x1": t.start.x, "y1": t.start.y, "x2": t.end.x, "y2": t.end.y
+            })
+        })
+        .collect();
+    let mut body = json!({
+        "source": "ipc",
+        "segment_count": segments.len(),
+        "length_mm": (length * 1e6).round() / 1e6,
+        "segments": segments
+    });
+    if let Some(other) = created.iter().find(|t| t.net_name != net_name) {
+        note_net_reassignment(&mut body, &net_name, &other.net_name);
+    }
+    Ok(CallToolResult::json(&body))
 }
 
 async fn handle_route_pad_to_pad(
@@ -570,11 +893,122 @@ async fn handle_add_via(
     let drill = args["drill"].as_f64().unwrap_or(0.4);
     let pad_size = args["pad_size"].as_f64().unwrap_or(0.8);
 
+    use konnect_ipc::builders::ViaKind;
+    let kind = match args.get("via_type") {
+        None | Some(serde_json::Value::Null) => ViaKind::Through,
+        Some(serde_json::Value::String(kind)) => match kind.as_str() {
+            "through" => ViaKind::Through,
+            "blind" => ViaKind::Blind,
+            "buried" => ViaKind::Buried,
+            "micro" => ViaKind::Micro,
+            _ => {
+                return Ok(crate::tools::invalid_arg(
+                    "via_type",
+                    "expected 'through', 'blind', 'buried' or 'micro'",
+                ))
+            }
+        },
+        Some(_) => return Ok(crate::tools::invalid_arg("via_type", "expected a string")),
+    };
+    let layer_arg = |field: &str| -> Result<Option<String>, CallToolResult> {
+        match args.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(layer)) if layer.ends_with(".Cu") => {
+                Ok(Some(layer.clone()))
+            }
+            Some(_) => Err(crate::tools::invalid_arg(
+                field,
+                "expected a copper layer name such as 'F.Cu' or 'In1.Cu'",
+            )),
+        }
+    };
+    let (start_layer, end_layer) = match (layer_arg("start_layer"), layer_arg("end_layer")) {
+        (Ok(start), Ok(end)) => (start, end),
+        (Err(error), _) | (_, Err(error)) => return Ok(error),
+    };
+    if kind != ViaKind::Through || start_layer.is_some() || end_layer.is_some() {
+        let (Some(start), Some(end)) = (start_layer, end_layer) else {
+            return Ok(crate::tools::invalid_arg(
+                "start_layer",
+                "a blind, buried or micro via needs both start_layer and end_layer",
+            ));
+        };
+        // The span decides the kind, so a mislabelled via is refused rather
+        // than drawn as something KiCad's DRC will reject later.
+        let outer = |layer: &str| layer == "F.Cu" || layer == "B.Cu";
+        let outer_ends = usize::from(outer(&start)) + usize::from(outer(&end));
+        let consistent = match kind {
+            ViaKind::Through => outer_ends == 2,
+            ViaKind::Blind => outer_ends == 1,
+            ViaKind::Buried => outer_ends == 0,
+            ViaKind::Micro => outer_ends <= 1,
+        };
+        if !consistent {
+            return Ok(crate::tools::invalid_arg(
+                "via_type",
+                &format!(
+                    "a {} via cannot span {start} to {end}: through joins both outer layers, \
+                     blind exactly one, buried none, micro at most one",
+                    kind.as_str()
+                ),
+            ));
+        }
+        let board = get_path(args, "board")?;
+        let net_ipc = net_name.clone();
+        let created = match super::pcb_zones::on_live_board(ctx, &board, move |c, document| {
+            c.add_via_spanning_in(
+                document, &net_ipc, x, y, drill, pad_size, kind, &start, &end,
+            )
+        })
+        .await?
+        {
+            Ok(value) => value,
+            Err(refusal) => return Ok(refusal),
+        };
+        let Some(via) = created else {
+            return Ok(super::pcb_zones::not_confirmed(&board, "add_via"));
+        };
+        let mut body = json!({ "source": "ipc", "via": via_json(&via) });
+        note_net_reassignment(&mut body, &net_name, &via.net_name);
+        return Ok(CallToolResult::json(&body));
+    }
+
+    // A through via: the same request as ever, answered with what the board
+    // holds afterwards rather than with the request.
+    let board = get_path(args, "board")?;
     let net_ipc = net_name.clone();
-    ipc!(ctx, args, |c| c.add_via(&net_ipc, x, y, drill, pad_size));
-    Ok(CallToolResult::json(
-        &json!({ "net": net_name, "x": x, "y": y, "drill": drill, "pad_size": pad_size }),
-    ))
+    let created = match super::pcb_zones::on_live_board(ctx, &board, move |c, document| {
+        c.add_via_spanning_in(
+            document,
+            &net_ipc,
+            x,
+            y,
+            drill,
+            pad_size,
+            ViaKind::Through,
+            "F.Cu",
+            "B.Cu",
+        )
+    })
+    .await?
+    {
+        Ok(value) => value,
+        Err(refusal) => return Ok(refusal),
+    };
+    let Some(via) = created else {
+        return Ok(super::pcb_zones::not_confirmed(&board, "add_via"));
+    };
+    let mut body = json!({
+        "net": via.net_name,
+        "x": via.position.x,
+        "y": via.position.y,
+        "drill": via.drill.unwrap_or(drill),
+        "pad_size": via.diameter.unwrap_or(pad_size),
+        "uuid": via.uuid,
+        "via": via_json(&via)
+    });
+    note_net_reassignment(&mut body, &net_name, &via.net_name);
+    Ok(CallToolResult::json(&body))
 }
 
 fn extension_is(path: &Path, expected: &str) -> bool {
@@ -1227,6 +1661,339 @@ async fn handle_query_traces(
     ))
 }
 
+fn via_json(via: &konnect_ipc::IpcVia) -> serde_json::Value {
+    json!({
+        "uuid": via.uuid,
+        "net": via.net_name,
+        "x": via.position.x,
+        "y": via.position.y,
+        "drill": via.drill,
+        "diameter": via.diameter,
+        "via_type": via.via_type,
+        "start_layer": via.start_layer,
+        "end_layer": via.end_layer,
+        "locked": via.locked
+    })
+}
+
+pub(super) fn zone_json(zone: &konnect_ipc::IpcZone) -> serde_json::Value {
+    json!({
+        "uuid": zone.uuid,
+        "zone_type": zone.zone_type,
+        "name": zone.name,
+        "net": zone.net_name,
+        "layers": zone.layers,
+        "priority": zone.priority,
+        "filled": zone.filled,
+        "locked": zone.locked,
+        "clearance": zone.clearance,
+        "min_thickness": zone.min_thickness,
+        "keepout": zone.keepout.as_ref().map(|keepout| json!({
+            "copper": keepout.copper,
+            "vias": keepout.vias,
+            "tracks": keepout.tracks,
+            "pads": keepout.pads,
+            "footprints": keepout.footprints
+        })),
+        "outline_count": zone.outline_count,
+        "outline": zone
+            .outline
+            .iter()
+            .map(|point| json!({ "x": point.x, "y": point.y }))
+            .collect::<Vec<_>>()
+    })
+}
+
+async fn handle_query_vias(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let net = args["net_name"].as_str().map(String::from);
+    let vias = ipc!(ctx, args, |c, document| c
+        .get_vias_in(document, net.as_deref()));
+    let items: Vec<serde_json::Value> = vias.iter().map(via_json).collect();
+    Ok(CallToolResult::json(
+        &json!({ "count": items.len(), "vias": items }),
+    ))
+}
+
+pub(super) async fn handle_query_zones(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let zone_type = match args.get("zone_type") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(kind))
+            if matches!(
+                kind.as_str(),
+                "copper" | "rule_area" | "teardrop" | "graphical"
+            ) =>
+        {
+            Some(kind.clone())
+        }
+        Some(_) => {
+            return Ok(crate::tools::invalid_arg(
+                "zone_type",
+                "expected 'copper', 'rule_area', 'teardrop' or 'graphical'",
+            ))
+        }
+    };
+    let net = args["net_name"].as_str().map(String::from);
+    let zones = ipc!(ctx, args, |c, document| c.get_zones_in(document));
+    let items: Vec<serde_json::Value> = zones
+        .iter()
+        .filter(|zone| {
+            zone_type
+                .as_deref()
+                .is_none_or(|kind| zone.zone_type == kind)
+        })
+        .filter(|zone| net.as_deref().is_none_or(|name| zone.net_name == name))
+        .map(zone_json)
+        .collect();
+    Ok(CallToolResult::json(
+        &json!({ "count": items.len(), "zones": items }),
+    ))
+}
+
+/// KiCad took a delete command and the board could not be shown to reflect
+/// it. Not a connectivity problem: the board may have changed.
+fn delete_not_proven(
+    board: &std::path::Path,
+    operation: &str,
+    reason: impl Into<String>,
+) -> CallToolResult {
+    let reason = reason.into();
+    let path = board.display().to_string();
+    CallToolResult::error_kind(
+        ToolErrorKind::MutationOutcomeUncertain {
+            operation: operation.to_owned(),
+            path: path.clone(),
+            reason: reason.clone(),
+        },
+        format!(
+            "{operation}: {reason}. The live board '{path}' may have changed; query it again before retrying."
+        ),
+    )
+}
+
+async fn handle_delete_via(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    let uuid = match require_str(args, "uuid") {
+        Ok(v) => v.to_string(),
+        Err(e) => return Ok(e),
+    };
+    let board_ipc = board.clone();
+    let uuid_ipc = uuid.clone();
+    let deleted = match with_board_ipc_classified(ctx, &board, move |client, _| {
+        client.delete_via_verified(&board_ipc, &uuid_ipc)
+    })
+    .await?
+    {
+        Ok(deleted) => deleted,
+        Err(error) => {
+            return Ok(CallToolResult::error(format!(
+                "KiCAD must be running with the board loaded (IPC error: {})",
+                error.message()
+            )))
+        }
+    };
+    let via = match deleted {
+        konnect_ipc::VerifiedDelete::Deleted(via) => via,
+        konnect_ipc::VerifiedDelete::NotFound => return Ok(CallToolResult::error_kind(
+            ToolErrorKind::StaleTarget {
+                target: uuid,
+                reason: "the UUID is not an observed via on the requested board".to_string(),
+            },
+            "The requested UUID is not a via on the requested board. No board item was deleted.",
+        )),
+        konnect_ipc::VerifiedDelete::StillPresent(_) => {
+            return Ok(delete_not_proven(
+                &board,
+                "delete_via",
+                "KiCad accepted the delete but read-back still lists the item",
+            ))
+        }
+        konnect_ipc::VerifiedDelete::ReadbackFailed(_, why) => {
+            return Ok(delete_not_proven(
+                &board,
+                "delete_via",
+                format!(
+                "KiCad accepted the delete but the read-back failed ({why}); the item may be gone"
+            ),
+            ))
+        }
+    };
+    Ok(CallToolResult::json(&json!({
+        "deleted_uuid": via.uuid,
+        "deleted_type": "via",
+        "preimage": via_json(&via),
+        "postcondition": "absent_from_via_readback"
+    })))
+}
+
+pub(super) async fn handle_delete_zone(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    let uuid = match require_str(args, "uuid") {
+        Ok(v) => v.to_string(),
+        Err(e) => return Ok(e),
+    };
+    let board_ipc = board.clone();
+    let uuid_ipc = uuid.clone();
+    let deleted = match with_board_ipc_classified(ctx, &board, move |client, _| {
+        client.delete_zone_verified(&board_ipc, &uuid_ipc)
+    })
+    .await?
+    {
+        Ok(deleted) => deleted,
+        Err(error) => {
+            return Ok(CallToolResult::error(format!(
+                "KiCAD must be running with the board loaded (IPC error: {})",
+                error.message()
+            )))
+        }
+    };
+    let zone = match deleted {
+        konnect_ipc::VerifiedDelete::Deleted(zone) => zone,
+        konnect_ipc::VerifiedDelete::NotFound => return Ok(CallToolResult::error_kind(
+            ToolErrorKind::StaleTarget {
+                target: uuid,
+                reason: "the UUID is not an observed zone on the requested board".to_string(),
+            },
+            "The requested UUID is not a zone on the requested board. No board item was deleted.",
+        )),
+        konnect_ipc::VerifiedDelete::StillPresent(_) => {
+            return Ok(delete_not_proven(
+                &board,
+                "delete_zone",
+                "KiCad accepted the delete but read-back still lists the item",
+            ))
+        }
+        konnect_ipc::VerifiedDelete::ReadbackFailed(_, why) => {
+            return Ok(delete_not_proven(
+                &board,
+                "delete_zone",
+                format!(
+                "KiCad accepted the delete but the read-back failed ({why}); the item may be gone"
+            ),
+            ))
+        }
+    };
+    Ok(CallToolResult::json(&json!({
+        "deleted_uuid": zone.uuid,
+        "deleted_type": format!("{}_zone", zone.zone_type),
+        "preimage": zone_json(&zone),
+        "postcondition": "absent_from_zone_readback"
+    })))
+}
+
+/// Routed copper of one net, accumulated from the board's own items.
+#[derive(Default)]
+struct NetCopper {
+    segment_length: f64,
+    arc_length: f64,
+    segments: usize,
+    arcs: usize,
+    vias: usize,
+    layers: std::collections::BTreeSet<String>,
+}
+
+/// Sum routed copper per net from the tracks, arcs and vias KiCad listed.
+fn net_copper(
+    tracks: &[konnect_ipc::IpcTrack],
+    arcs: &[konnect_ipc::IpcTrackArc],
+    vias: &[konnect_ipc::IpcVia],
+) -> std::collections::BTreeMap<String, NetCopper> {
+    let mut nets: std::collections::BTreeMap<String, NetCopper> = Default::default();
+    for track in tracks {
+        let net = nets.entry(track.net_name.clone()).or_default();
+        net.segment_length +=
+            ((track.end.x - track.start.x).powi(2) + (track.end.y - track.start.y).powi(2)).sqrt();
+        net.segments += 1;
+        net.layers.insert(track.layer.clone());
+    }
+    for arc in arcs {
+        let net = nets.entry(arc.net_name.clone()).or_default();
+        net.arc_length += arc.length_mm();
+        net.arcs += 1;
+        net.layers.insert(arc.layer.clone());
+    }
+    for via in vias {
+        nets.entry(via.net_name.clone()).or_default().vias += 1;
+    }
+    nets
+}
+
+async fn handle_get_net_lengths(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let wanted = match crate::tools::opt_str_list(args, "nets") {
+        Ok(list) => list,
+        Err(error) => return Ok(error),
+    };
+    let name_contains = match args.get("name_contains") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        Some(_) => {
+            return Ok(crate::tools::invalid_arg(
+                "name_contains",
+                "expected a non-empty string",
+            ))
+        }
+    };
+
+    // One bound read of all three item classes, so the sums describe one
+    // board state rather than three.
+    let (tracks, arcs, vias) = ipc!(ctx, args, |c, document| c.get_routing_items_in(document));
+    let mut copper = net_copper(&tracks, &arcs, &vias);
+
+    // A net asked for by name is reported even with no copper: zero length is
+    // the answer for an unrouted net, not a reason to leave it out.
+    if let Some(names) = &wanted {
+        for name in names {
+            copper.entry(name.clone()).or_default();
+        }
+    }
+    let round = |mm: f64| (mm * 1e6).round() / 1e6;
+    let nets: Vec<serde_json::Value> = copper
+        .iter()
+        .filter(|(name, _)| wanted.as_ref().is_none_or(|names| names.contains(name)))
+        .filter(|(name, _)| {
+            name_contains
+                .as_deref()
+                .is_none_or(|text| name.contains(text))
+        })
+        .map(|(name, net)| {
+            json!({
+                "net": name,
+                "length_mm": round(net.segment_length + net.arc_length),
+                "segment_length_mm": round(net.segment_length),
+                "arc_length_mm": round(net.arc_length),
+                "segment_count": net.segments,
+                "arc_count": net.arcs,
+                "via_count": net.vias,
+                "layers": net.layers
+            })
+        })
+        .collect();
+    Ok(CallToolResult::json(&json!({
+        "source": "live_board",
+        "count": nets.len(),
+        "nets": nets,
+        "totals": {
+            "track_segments": tracks.len(),
+            "track_arcs": arcs.len(),
+            "vias": vias.len()
+        }
+    })))
+}
+
 async fn handle_get_nets_list(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -1398,6 +2165,31 @@ async fn handle_create_netclass(
         ("via_drill", "via_drill", 0.4),
         ("via_diameter", "via_diameter", 0.8),
     ];
+    // Settings with no creation default: written only when the caller names
+    // them, so a class that does not mention them keeps inheriting the
+    // Default's. KiCad's key and this tool's argument share one name.
+    const OPTIONAL_FIELDS: [&str; 5] = [
+        "diff_pair_width",
+        "diff_pair_gap",
+        "diff_pair_via_gap",
+        "microvia_diameter",
+        "microvia_drill",
+    ];
+    let mut optional: Vec<(&str, f64)> = Vec::new();
+    for field in OPTIONAL_FIELDS {
+        match args.get(field) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(value) => match value.as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+                Some(mm) => optional.push((field, mm)),
+                None => {
+                    return Ok(crate::tools::invalid_arg(
+                        field,
+                        "expected a positive number of mm",
+                    ))
+                }
+            },
+        }
+    }
     // Only the Default must be complete. Every other class may stay sparse.
     let is_default = name == DEFAULT_CLASS_NAME;
 
@@ -1433,6 +2225,9 @@ async fn handle_create_netclass(
                 class[key] = json!(value);
             }
         }
+        for (key, value) in &optional {
+            class[*key] = json!(value);
+        }
         // KiCad backfills from the Default, never into it, so a Default left
         // incomplete by an older Konnect can only be repaired here. Absent
         // keys only: overwriting one already set is #220.
@@ -1463,6 +2258,9 @@ async fn handle_create_netclass(
                 class[key] = json!(value);
             }
         }
+        for (key, value) in &optional {
+            class[*key] = json!(value);
+        }
         classes.push(class);
         false
     } else {
@@ -1472,6 +2270,9 @@ async fn handle_create_netclass(
         let mut class = json!({ "name": name, "priority": -1 });
         for (key, arg, default) in FIELDS {
             class[key] = json!(opt_f64(args, arg).unwrap_or(default));
+        }
+        for (key, value) in &optional {
+            class[*key] = json!(value);
         }
         classes.push(class);
         false
@@ -3459,5 +4260,764 @@ mod route_pad_to_pad_tests {
             result.content
         );
         assert!(tracks.lock().unwrap().is_empty());
+    }
+}
+
+/// `query_vias`, `query_zones`, `delete_via`, `delete_zone` and
+/// `get_net_lengths` against a mock KiCad holding a small board: what is
+/// listed, what is refused before `DeleteItems`, and what is reported only
+/// after read-back.
+#[cfg(test)]
+mod via_zone_and_length_tests {
+    use super::*;
+    use crate::tools::pcb_board::board_mock::{ctx_talking_to, spawn_kicad_holding_board};
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    use std::sync::{Arc, Mutex};
+
+    fn kiid(value: &str) -> Option<kiapi::common::types::Kiid> {
+        Some(kiapi::common::types::Kiid {
+            value: value.to_string(),
+        })
+    }
+
+    /// The board the mock holds: a 3-4-5 run on SIG (two segments, 3 + 4 mm),
+    /// a semicircular arc of radius 5 on SIG, one segment on GND, a via on
+    /// each net, a GND pour and a rule area.
+    fn board_items() -> Vec<(
+        kiapi::common::types::KiCadObjectType,
+        String,
+        prost_types::Any,
+    )> {
+        use kiapi::common::types::KiCadObjectType as Kind;
+        let mut items = Vec::new();
+        for (id, net, code, layer, x1, y1, x2, y2) in [
+            ("seg-1", "SIG", 2, "F.Cu", 0.0, 0.0, 3.0, 0.0),
+            ("seg-2", "SIG", 2, "B.Cu", 3.0, 0.0, 3.0, 4.0),
+            ("seg-3", "GND", 1, "F.Cu", 10.0, 10.0, 10.0, 12.5),
+        ] {
+            let mut track =
+                konnect_ipc::builders::build_track(net, code, layer, 0.2, x1, y1, x2, y2);
+            track.id = kiid(id);
+            items.push((
+                Kind::KotPcbTrace,
+                id.to_string(),
+                konnect_ipc::builders::pack_any(&track, "kiapi.board.types.Track"),
+            ));
+        }
+        let mut arc = konnect_ipc::builders::build_track_arc(
+            "SIG", 2, "F.Cu", 0.2, 5.0, 0.0, 0.0, 5.0, -5.0, 0.0,
+        );
+        arc.id = kiid("arc-1");
+        items.push((
+            Kind::KotPcbArc,
+            "arc-1".to_string(),
+            konnect_ipc::builders::pack_any(&arc, "kiapi.board.types.Arc"),
+        ));
+        for (id, net, code) in [("via-1", "SIG", 2), ("via-2", "GND", 1)] {
+            let mut via = konnect_ipc::builders::build_via(net, code, 3.0, 0.0, 0.3, 0.6);
+            via.id = kiid(id);
+            items.push((
+                Kind::KotPcbVia,
+                id.to_string(),
+                konnect_ipc::builders::pack_any(&via, "kiapi.board.types.Via"),
+            ));
+        }
+        let outline = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)];
+        let mut pour = konnect_ipc::builders::build_zone(
+            &konnect_ipc::builders::ZoneSpec {
+                layer: "F.Cu",
+                net_name: "GND",
+                points: &outline,
+                clearance_mm: 0.25,
+                min_thickness_mm: 0.2,
+                name: "ground pour",
+                priority: 2,
+                connection: kiapi::board::types::ZoneConnectionStyle::ZcsThermal,
+                extras: Default::default(),
+            },
+            1,
+        );
+        pour.id = kiid("zone-1");
+        items.push((
+            Kind::KotPcbZone,
+            "zone-1".to_string(),
+            konnect_ipc::builders::pack_any(&pour, "kiapi.board.types.Zone"),
+        ));
+        let mut keepout = pour.clone();
+        keepout.id = kiid("zone-2");
+        keepout.name = "antenna keepout".to_string();
+        keepout.r#type = kiapi::board::types::ZoneType::ZtRuleArea as i32;
+        keepout.settings = Some(kiapi::board::types::zone::Settings::RuleAreaSettings(
+            kiapi::board::types::RuleAreaSettings {
+                keepout_copper: true,
+                keepout_tracks: true,
+                keepout_vias: true,
+                ..Default::default()
+            },
+        ));
+        items.push((
+            Kind::KotPcbZone,
+            "zone-2".to_string(),
+            konnect_ipc::builders::pack_any(&keepout, "kiapi.board.types.Zone"),
+        ));
+        items
+    }
+
+    /// A mock KiCad holding [`board_items`]. `DeleteItems` removes what it
+    /// names — unless `honour_deletes` is false, modelling a KiCad that
+    /// accepts the command and deletes nothing. Returns the ids asked to be
+    /// deleted.
+    fn kicad(
+        board: &std::path::Path,
+        honour_deletes: bool,
+    ) -> (crate::test_support::MockIpcServer, Arc<Mutex<Vec<String>>>) {
+        let live = Arc::new(Mutex::new(board_items()));
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let asked_in_mock = asked.clone();
+        let server = spawn_kicad_holding_board(board, move |command| {
+            if command.type_url.ends_with("GetItems") {
+                let request =
+                    kiapi::common::commands::GetItems::decode(command.value.as_slice()).unwrap();
+                let items = live
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(kind, _, _)| request.types.contains(&(*kind as i32)))
+                    .map(|(_, _, item)| item.clone())
+                    .collect();
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::GetItemsResponse {
+                        header: None,
+                        status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                        items,
+                    },
+                    "kiapi.common.commands.GetItemsResponse",
+                ));
+            }
+            if command.type_url.ends_with("DeleteItems") {
+                let request =
+                    kiapi::common::commands::DeleteItems::decode(command.value.as_slice()).unwrap();
+                for id in &request.item_ids {
+                    asked_in_mock.lock().unwrap().push(id.value.clone());
+                    if honour_deletes {
+                        live.lock()
+                            .unwrap()
+                            .retain(|(_, live_id, _)| *live_id != id.value);
+                    }
+                }
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::DeleteItemsResponse {
+                        header: None,
+                        status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                        deleted_items: vec![],
+                    },
+                    "kiapi.common.commands.DeleteItemsResponse",
+                ));
+            }
+            None
+        });
+        (server, asked)
+    }
+
+    fn board_file() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("target.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb (version 20260206))").unwrap();
+        (dir, board)
+    }
+
+    fn body(result: &CallToolResult) -> serde_json::Value {
+        assert!(!result.is_error, "{result:?}");
+        match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+                serde_json::from_str(text).unwrap()
+            }
+            other => panic!("expected text result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn vias_and_zones_are_listed_with_their_kind_and_settings() {
+        let (_dir, board) = board_file();
+        let (server, _) = kicad(&board, true);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let args = json!({ "board": board.to_string_lossy() });
+
+        let vias = body(&handle_query_vias(&args, &ctx).await.unwrap());
+        assert_eq!(vias["count"], 2);
+        let via = &vias["vias"][0];
+        assert_eq!(via["uuid"], "via-1");
+        assert_eq!(via["net"], "SIG");
+        assert_eq!(via["via_type"], "through");
+        assert_eq!(via["drill"], 0.3);
+        assert_eq!(via["diameter"], 0.6);
+        assert_eq!(via["start_layer"], "F.Cu");
+        assert_eq!(via["end_layer"], "B.Cu");
+        let gnd_only = body(
+            &handle_query_vias(
+                &json!({ "board": board.to_string_lossy(), "net_name": "GND" }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(gnd_only["count"], 1);
+        assert_eq!(gnd_only["vias"][0]["uuid"], "via-2");
+
+        let zones = body(&handle_query_zones(&args, &ctx).await.unwrap());
+        assert_eq!(zones["count"], 2);
+        let pour = &zones["zones"][0];
+        assert_eq!(pour["zone_type"], "copper");
+        assert_eq!(pour["name"], "ground pour");
+        assert_eq!(pour["net"], "GND");
+        assert_eq!(pour["layers"], json!(["F.Cu"]));
+        assert_eq!(pour["priority"], 2);
+        assert_eq!(pour["clearance"], 0.25);
+        assert_eq!(pour["keepout"], serde_json::Value::Null);
+        assert_eq!(pour["outline"].as_array().unwrap().len(), 4);
+
+        let rule_areas = body(
+            &handle_query_zones(
+                &json!({ "board": board.to_string_lossy(), "zone_type": "rule_area" }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(rule_areas["count"], 1);
+        let keepout = &rule_areas["zones"][0];
+        assert_eq!(keepout["uuid"], "zone-2");
+        assert_eq!(keepout["net"], "");
+        assert_eq!(
+            keepout["keepout"],
+            json!({ "copper": true, "vias": true, "tracks": true, "pads": false, "footprints": false })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_uuid_of_the_wrong_kind_is_refused_before_delete_items() {
+        let (_dir, board) = board_file();
+        let (server, asked) = kicad(&board, true);
+        let ctx = ctx_talking_to(server.address().to_string());
+        for uuid in ["zone-1", "seg-1", "arc-1", "missing"] {
+            let result = handle_delete_via(
+                &json!({ "board": board.to_string_lossy(), "uuid": uuid }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert!(result.is_error, "delete_via accepted {uuid}");
+            assert_eq!(
+                crate::mcp::error::extract_error_kind(&result).as_deref(),
+                Some("stale_target")
+            );
+        }
+        for uuid in ["via-1", "seg-1", "arc-1", "missing"] {
+            let result = handle_delete_zone(
+                &json!({ "board": board.to_string_lossy(), "uuid": uuid }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert!(result.is_error, "delete_zone accepted {uuid}");
+            assert_eq!(
+                crate::mcp::error::extract_error_kind(&result).as_deref(),
+                Some("stale_target")
+            );
+        }
+        assert!(asked.lock().unwrap().is_empty(), "DeleteItems was sent");
+    }
+
+    #[tokio::test]
+    async fn a_delete_reports_the_preimage_only_after_readback_proves_absence() {
+        let (_dir, board) = board_file();
+        let (server, asked) = kicad(&board, true);
+        let ctx = ctx_talking_to(server.address().to_string());
+
+        let via = body(
+            &handle_delete_via(
+                &json!({ "board": board.to_string_lossy(), "uuid": "via-2" }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(via["deleted_uuid"], "via-2");
+        assert_eq!(via["deleted_type"], "via");
+        assert_eq!(via["preimage"]["net"], "GND");
+        assert_eq!(via["postcondition"], "absent_from_via_readback");
+
+        let zone = body(
+            &handle_delete_zone(
+                &json!({ "board": board.to_string_lossy(), "uuid": "zone-2" }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(zone["deleted_type"], "rule_area_zone");
+        assert_eq!(zone["preimage"]["name"], "antenna keepout");
+        assert_eq!(zone["postcondition"], "absent_from_zone_readback");
+
+        assert_eq!(*asked.lock().unwrap(), vec!["via-2", "zone-2"]);
+        // Exactly the named items are gone.
+        let args = json!({ "board": board.to_string_lossy() });
+        assert_eq!(
+            body(&handle_query_vias(&args, &ctx).await.unwrap())["count"],
+            1
+        );
+        assert_eq!(
+            body(&handle_query_zones(&args, &ctx).await.unwrap())["count"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_kicad_accepts_but_does_not_perform_is_not_reported_as_done() {
+        let (_dir, board) = board_file();
+        let (server, asked) = kicad(&board, false);
+        let ctx = ctx_talking_to(server.address().to_string());
+        for (uuid, is_via) in [("via-1", true), ("zone-1", false)] {
+            let args = json!({ "board": board.to_string_lossy(), "uuid": uuid });
+            let outcome = if is_via {
+                handle_delete_via(&args, &ctx).await
+            } else {
+                handle_delete_zone(&args, &ctx).await
+            };
+            // KiCad took the command and still lists the item: that is an
+            // uncertain mutation, not a success and not a connection error.
+            let result = outcome.unwrap();
+            assert!(result.is_error, "{uuid} reported deleted: {result:?}");
+            assert_eq!(
+                crate::mcp::error::extract_error_kind(&result).as_deref(),
+                Some("mutation_outcome_uncertain"),
+                "{uuid}: {result:?}"
+            );
+        }
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn net_lengths_sum_segments_and_arcs_and_count_vias() {
+        let (_dir, board) = board_file();
+        let (server, _) = kicad(&board, true);
+        let ctx = ctx_talking_to(server.address().to_string());
+
+        let all = body(
+            &handle_get_net_lengths(&json!({ "board": board.to_string_lossy() }), &ctx)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(all["source"], "live_board");
+        assert_eq!(all["count"], 2);
+        assert_eq!(
+            all["totals"],
+            json!({ "track_segments": 3, "track_arcs": 1, "vias": 2 })
+        );
+        let nets = all["nets"].as_array().unwrap();
+        let gnd = nets.iter().find(|net| net["net"] == "GND").unwrap();
+        assert_eq!(gnd["length_mm"], 2.5);
+        assert_eq!(gnd["via_count"], 1);
+        let sig = nets.iter().find(|net| net["net"] == "SIG").unwrap();
+        // 3 + 4 mm of straight track, plus a radius-5 semicircle.
+        assert_eq!(sig["segment_length_mm"], 7.0);
+        assert_eq!(sig["segment_count"], 2);
+        assert_eq!(sig["arc_count"], 1);
+        let arc = sig["arc_length_mm"].as_f64().unwrap();
+        assert!((arc - 5.0 * std::f64::consts::PI).abs() < 1e-6, "{arc}");
+        assert!((sig["length_mm"].as_f64().unwrap() - (7.0 + arc)).abs() < 1e-6);
+        assert_eq!(sig["layers"], json!(["B.Cu", "F.Cu"]));
+
+        // A net asked for by name is reported at zero length, not omitted.
+        let named = body(
+            &handle_get_net_lengths(
+                &json!({ "board": board.to_string_lossy(), "nets": ["GND", "UNROUTED"] }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(named["count"], 2);
+        let unrouted = named["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["net"] == "UNROUTED")
+            .unwrap();
+        assert_eq!(unrouted["length_mm"], 0.0);
+        assert_eq!(unrouted["segment_count"], 0);
+
+        let filtered = body(
+            &handle_get_net_lengths(
+                &json!({ "board": board.to_string_lossy(), "name_contains": "SI" }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(filtered["count"], 1);
+        assert_eq!(filtered["nets"][0]["net"], "SIG");
+    }
+}
+
+/// The live-board editing tools against a mock KiCad that stores what it is
+/// sent: via spans, arc and path routing, rule areas and board graphics.
+/// What KiCad itself accepts is covered by the live checks recorded in
+/// CHANGELOG.md; these pin validation, all-or-nothing behaviour and the
+/// messages that are built.
+#[cfg(test)]
+mod live_edit_tool_tests {
+    use super::*;
+    use crate::tools::pcb_board::board_mock::{ctx_talking_to, spawn_kicad_holding_board};
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    use std::sync::{Arc, Mutex};
+
+    type Sent = Arc<Mutex<Vec<prost_types::Any>>>;
+
+    /// A four-layer board with nets GND (1) and SIG (2). `CreateItems` gives
+    /// each item an id and keeps it; `GetItems` serves what was kept.
+    fn kicad(board: &std::path::Path) -> (crate::test_support::MockIpcServer, Sent) {
+        let sent: Sent = Arc::new(Mutex::new(Vec::new()));
+        let stored = sent.clone();
+        let server = spawn_kicad_holding_board(board, move |command| {
+            let bytes = command.value.as_slice();
+            if command.type_url.ends_with("GetNets") {
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::board::commands::NetsResponse {
+                        nets: vec![
+                            konnect_ipc::builders::net("GND", 1),
+                            konnect_ipc::builders::net("SIG", 2),
+                        ],
+                    },
+                    "kiapi.board.commands.NetsResponse",
+                ));
+            }
+            if command.type_url.ends_with("GetBoardEnabledLayers") {
+                use kiapi::board::types::BoardLayer as L;
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::board::commands::BoardEnabledLayersResponse {
+                        copper_layer_count: 4,
+                        layers: [L::BlFCu, L::BlBCu, L::BlIn1Cu, L::BlIn2Cu, L::BlEdgeCuts]
+                            .iter()
+                            .map(|layer| *layer as i32)
+                            .collect(),
+                    },
+                    "kiapi.board.commands.BoardEnabledLayersResponse",
+                ));
+            }
+            if command.type_url.ends_with("CreateItems") {
+                let request = kiapi::common::commands::CreateItems::decode(bytes).unwrap();
+                let mut kept = stored.lock().unwrap();
+                let mut created = Vec::new();
+                for mut item in request.items {
+                    let id = Some(kiapi::common::types::Kiid {
+                        value: format!("new-{}", kept.len() + 1),
+                    });
+                    // Assign the id the way KiCad does, per declared type.
+                    macro_rules! with_id {
+                        ($ty:ty, $name:literal) => {
+                            if item.type_url.ends_with($name) {
+                                let mut message = <$ty>::decode(item.value.as_slice()).unwrap();
+                                message.id = id.clone();
+                                item = konnect_ipc::builders::pack_any(
+                                    &message,
+                                    concat!("kiapi.board.types.", $name),
+                                );
+                            }
+                        };
+                    }
+                    with_id!(kiapi::board::types::Track, "Track");
+                    with_id!(kiapi::board::types::Arc, "Arc");
+                    with_id!(kiapi::board::types::Via, "Via");
+                    with_id!(kiapi::board::types::Zone, "Zone");
+                    with_id!(kiapi::board::types::BoardGraphicShape, "BoardGraphicShape");
+                    kept.push(item.clone());
+                    created.push(kiapi::common::commands::ItemCreationResult {
+                        status: Some(kiapi::common::commands::ItemStatus {
+                            code: kiapi::common::commands::ItemStatusCode::IscOk as i32,
+                            error_message: String::new(),
+                        }),
+                        item: Some(item),
+                    });
+                }
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::CreateItemsResponse {
+                        header: None,
+                        status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                        created_items: created,
+                    },
+                    "kiapi.common.commands.CreateItemsResponse",
+                ));
+            }
+            if command.type_url.ends_with("GetItems") {
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::GetItemsResponse {
+                        header: None,
+                        status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                        items: stored.lock().unwrap().clone(),
+                    },
+                    "kiapi.common.commands.GetItemsResponse",
+                ));
+            }
+            None
+        });
+        (server, sent)
+    }
+
+    fn board_file() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("target.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb (version 20260206))").unwrap();
+        (dir, board)
+    }
+
+    fn body(result: &CallToolResult) -> serde_json::Value {
+        assert!(!result.is_error, "{result:?}");
+        match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+                serde_json::from_str(text).unwrap()
+            }
+            other => panic!("expected text result, got {other:?}"),
+        }
+    }
+
+    fn with_board(board: &std::path::Path, mut args: serde_json::Value) -> serde_json::Value {
+        args["board"] = json!(board.to_string_lossy());
+        args
+    }
+
+    #[tokio::test]
+    async fn a_blind_via_carries_its_span_and_type_and_is_read_back() {
+        let (_dir, board) = board_file();
+        let (server, sent) = kicad(&board);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let result = body(
+            &handle_add_via(
+                &with_board(
+                    &board,
+                    json!({
+                        "net_name": "SIG", "x": 10.0, "y": 20.0, "drill": 0.2, "pad_size": 0.45,
+                        "via_type": "blind", "start_layer": "F.Cu", "end_layer": "In2.Cu"
+                    }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(result["via"]["via_type"], "blind");
+        assert_eq!(result["via"]["start_layer"], "F.Cu");
+        assert_eq!(result["via"]["end_layer"], "In2.Cu");
+        assert_eq!(result["via"]["net"], "SIG");
+        assert_eq!(result["via"]["uuid"], "new-1");
+        // The message KiCad received: every copper layer of the span, in
+        // stack order, and the V10 blind type.
+        let via =
+            kiapi::board::types::Via::decode(sent.lock().unwrap()[0].value.as_slice()).unwrap();
+        use kiapi::board::types::BoardLayer as L;
+        assert_eq!(
+            via.pad_stack.unwrap().layers,
+            vec![L::BlFCu as i32, L::BlIn1Cu as i32, L::BlIn2Cu as i32]
+        );
+        assert_eq!(via.r#type, kiapi::board::types::ViaType::VtBlind as i32);
+    }
+
+    #[tokio::test]
+    async fn a_via_whose_span_contradicts_its_type_is_refused_before_kicad() {
+        let (_dir, board) = board_file();
+        let (server, sent) = kicad(&board);
+        let ctx = ctx_talking_to(server.address().to_string());
+        for args in [
+            // blind must touch exactly one outer layer
+            json!({ "via_type": "blind", "start_layer": "In1.Cu", "end_layer": "In2.Cu" }),
+            json!({ "via_type": "blind", "start_layer": "F.Cu", "end_layer": "B.Cu" }),
+            // buried must touch none
+            json!({ "via_type": "buried", "start_layer": "F.Cu", "end_layer": "In1.Cu" }),
+            // a span needs both ends
+            json!({ "via_type": "micro", "start_layer": "F.Cu" }),
+            json!({ "via_type": "buried" }),
+            // a through via with an inner span is not a through via
+            json!({ "start_layer": "F.Cu", "end_layer": "In1.Cu" }),
+            json!({ "via_type": "laser", "start_layer": "F.Cu", "end_layer": "In1.Cu" }),
+            json!({ "via_type": "blind", "start_layer": "F.SilkS", "end_layer": "In1.Cu" }),
+            // enabled layers and stack order are checked against the board
+            json!({ "via_type": "buried", "start_layer": "In2.Cu", "end_layer": "In1.Cu" }),
+            json!({ "via_type": "buried", "start_layer": "In1.Cu", "end_layer": "In7.Cu" }),
+        ] {
+            let mut full = with_board(&board, args.clone());
+            full["net_name"] = json!("SIG");
+            full["x"] = json!(1.0);
+            full["y"] = json!(1.0);
+            let result = handle_add_via(&full, &ctx).await.unwrap();
+            assert!(result.is_error, "accepted {args}");
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "something was sent to KiCad"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_becomes_one_create_of_consecutive_segments() {
+        let (_dir, board) = board_file();
+        let (server, sent) = kicad(&board);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let result = body(
+            &handle_route_path(
+                &with_board(
+                    &board,
+                    json!({
+                        "net_name": "GND", "layer": "F.Cu", "width": 0.3,
+                        "points": [{ "x": 0, "y": 0 }, { "x": 3, "y": 0 }, { "x": 3, "y": 4 }]
+                    }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(result["segment_count"], 2);
+        assert_eq!(result["length_mm"], 7.0);
+        assert_eq!(result["segments"][1]["x1"], 3.0);
+        assert_eq!(result["segments"][1]["y2"], 4.0);
+        assert!(result.get("warning").is_none());
+        assert_eq!(sent.lock().unwrap().len(), 2);
+
+        for args in [
+            json!({ "points": [{ "x": 0, "y": 0 }] }),
+            json!({ "points": [{ "x": 0, "y": 0 }, { "x": 0, "y": 0 }] }),
+            json!({ "points": [{ "x": 0, "y": 0 }, { "x": 1 }] }),
+            json!({ "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 1 }], "width": 0 }),
+            json!({ "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 1 }], "layer": "F.SilkS" }),
+        ] {
+            let mut full = with_board(&board, json!({ "net_name": "GND", "layer": "F.Cu" }));
+            for (key, value) in args.as_object().unwrap() {
+                full[key] = value.clone();
+            }
+            assert!(
+                handle_route_path(&full, &ctx).await.unwrap().is_error,
+                "accepted {args}"
+            );
+        }
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            2,
+            "a refused path reached KiCad"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_arc_reports_its_length_and_a_straight_one_is_refused() {
+        let (_dir, board) = board_file();
+        let (server, sent) = kicad(&board);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let result = body(
+            &handle_route_arc(
+                &with_board(
+                    &board,
+                    json!({
+                        "net_name": "SIG", "layer": "B.Cu",
+                        "x1": 5, "y1": 0, "mid_x": 0, "mid_y": 5, "x2": -5, "y2": 0
+                    }),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        let length = result["length_mm"].as_f64().unwrap();
+        assert!(
+            (length - 5.0 * std::f64::consts::PI).abs() < 1e-5,
+            "{length}"
+        );
+        assert_eq!(result["layer"], "B.Cu");
+        assert_eq!(result["uuid"], "new-1");
+
+        let straight = handle_route_arc(
+            &with_board(
+                &board,
+                json!({
+                    "net_name": "SIG", "layer": "B.Cu",
+                    "x1": 0, "y1": 0, "mid_x": 1, "mid_y": 0, "x2": 2, "y2": 0
+                }),
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(straight.is_error);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_net_kicad_changed_is_reported_with_a_warning() {
+        let mut same = json!({ "net": "GND" });
+        note_net_reassignment(&mut same, "GND", "GND");
+        assert!(same.get("warning").is_none() && same.get("requested_net").is_none());
+        let mut moved = json!({ "net": "VCC" });
+        note_net_reassignment(&mut moved, "GND", "VCC");
+        assert_eq!(moved["requested_net"], "GND");
+        assert!(moved["warning"].as_str().unwrap().contains("'VCC'"));
+    }
+
+    #[tokio::test]
+    async fn a_rule_area_is_sent_as_one_and_must_prohibit_something() {
+        let (_dir, board) = board_file();
+        let (server, sent) = kicad(&board);
+        let ctx = Arc::new(ctx_talking_to(server.address().to_string()));
+        let tool = crate::tools::pcb_zones::tools()
+            .into_iter()
+            .find(|tool| tool.name == "add_rule_area")
+            .unwrap();
+        let call = |args: serde_json::Value| {
+            let handler = tool.handler.clone();
+            let ctx = ctx.clone();
+            async move { handler(&args, ctx).await.unwrap() }
+        };
+        let square =
+            json!([{ "x": 0, "y": 0 }, { "x": 5, "y": 0 }, { "x": 5, "y": 5 }, { "x": 0, "y": 5 }]);
+        let result = body(
+            &call(with_board(
+                &board,
+                json!({
+                    "layers": ["F.Cu", "B.Cu"], "points": square, "name": "antenna",
+                    "keepout_tracks": true, "keepout_copper": true
+                }),
+            ))
+            .await,
+        );
+        assert_eq!(result["rule_area"]["zone_type"], "rule_area");
+        assert_eq!(result["rule_area"]["layers"], json!(["F.Cu", "B.Cu"]));
+        assert_eq!(
+            result["rule_area"]["keepout"],
+            json!({ "copper": true, "vias": false, "tracks": true, "pads": false, "footprints": false })
+        );
+        let zone =
+            kiapi::board::types::Zone::decode(sent.lock().unwrap()[0].value.as_slice()).unwrap();
+        assert_eq!(
+            zone.r#type,
+            kiapi::board::types::ZoneType::ZtRuleArea as i32
+        );
+
+        for args in [
+            json!({ "layers": ["F.Cu"], "points": square }),
+            json!({ "layers": [], "points": square, "keepout_vias": true }),
+            json!({ "layers": ["F.SilkS"], "points": square, "keepout_vias": true }),
+            json!({ "layers": ["F.Cu", "F.Cu"], "points": square, "keepout_vias": true }),
+            json!({ "layers": ["F.Cu"], "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 1 }], "keepout_vias": true }),
+            json!({ "layers": ["F.Cu"], "points": square, "keepout_vias": "yes" }),
+        ] {
+            assert!(
+                call(with_board(&board, args.clone())).await.is_error,
+                "accepted {args}"
+            );
+        }
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            1,
+            "a refused rule area reached KiCad"
+        );
     }
 }

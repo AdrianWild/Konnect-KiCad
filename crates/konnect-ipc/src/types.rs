@@ -456,6 +456,165 @@ pub struct IpcTrack {
     pub end: IpcVector2,
 }
 
+/// A curved track segment (KiCad's `PCB_ARC`), by its three defining points.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcTrackArc {
+    pub uuid: String,
+    pub net_name: String,
+    pub layer: String,
+    pub width: f64,
+    pub start: IpcVector2,
+    pub mid: IpcVector2,
+    pub end: IpcVector2,
+}
+
+impl IpcTrackArc {
+    /// Length along the arc in mm. Three collinear points (a degenerate arc)
+    /// measure as the straight start-to-end distance.
+    pub fn length_mm(&self) -> f64 {
+        arc_length_mm(
+            (self.start.x, self.start.y),
+            (self.mid.x, self.mid.y),
+            (self.end.x, self.end.y),
+        )
+    }
+}
+
+/// Length of the circular arc through `start`, `mid`, `end`.
+pub fn arc_length_mm(start: (f64, f64), mid: (f64, f64), end: (f64, f64)) -> f64 {
+    let (ax, ay) = start;
+    let (bx, by) = mid;
+    let (cx, cy) = end;
+    let chord = ((cx - ax).powi(2) + (cy - ay).powi(2)).sqrt();
+    // Twice the signed triangle area; zero means the points are collinear.
+    let cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    let ab = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+    let bc = ((cx - bx).powi(2) + (cy - by).powi(2)).sqrt();
+    if cross.abs() < 1e-12 || chord < 1e-12 {
+        // Collinear: either a straight run, or start == end (a full circle
+        // cannot be stated by three points, so measure the out-and-back).
+        return ab + bc;
+    }
+    let radius = ab * bc * chord / (2.0 * cross.abs());
+    // The inscribed angle at `mid` subtends the chord; the arc through `mid`
+    // spans the central angle 2·(π − that angle). With u = start − mid and
+    // v = end − mid, π − ∠(u, v) = atan2(|u × v|, −u·v), which stays accurate
+    // for a nearly straight arc where `π − acos(…)` cancels to nothing.
+    let dot = (ax - bx) * (cx - bx) + (ay - by) * (cy - by);
+    let central = 2.0 * cross.abs().atan2(-dot);
+    radius * central
+}
+
+/// What a verified delete established. KiCad 10 commonly omits per-item
+/// deletion results, so the outcome is decided by reading the board again —
+/// and each way that can go is a different answer for the caller.
+#[derive(Debug, Clone)]
+pub enum VerifiedDelete<T> {
+    /// The id is not an item of the expected kind on that board; nothing was
+    /// sent to KiCad.
+    NotFound,
+    /// Read-back proves the item is gone. Carries what it was.
+    Deleted(T),
+    /// KiCad accepted the command and read-back still lists the item.
+    StillPresent(T),
+    /// KiCad accepted the command and the read-back itself failed: the item
+    /// may or may not be gone.
+    ReadbackFailed(T, String),
+}
+
+/// A via on the board.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcVia {
+    pub uuid: String,
+    pub net_name: String,
+    pub position: IpcVector2,
+    /// Drill diameter in mm; `None` when KiCad reported no drill.
+    pub drill: Option<f64>,
+    /// Pad (annulus outer) diameter in mm on the first copper layer entry.
+    pub diameter: Option<f64>,
+    /// `through`, `blind_buried`, `micro`, `blind`, `buried` or `unknown`.
+    pub via_type: String,
+    pub start_layer: String,
+    pub end_layer: String,
+    pub locked: bool,
+}
+
+/// A zone on the board: a copper pour, a rule area (keepout), a teardrop or a
+/// graphical zone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcZone {
+    pub uuid: String,
+    /// `copper`, `rule_area`, `teardrop`, `graphical` or `unknown`.
+    pub zone_type: String,
+    pub name: String,
+    /// Net of a copper zone; empty for the other kinds.
+    pub net_name: String,
+    pub layers: Vec<String>,
+    pub priority: u32,
+    pub filled: bool,
+    pub locked: bool,
+    /// Vertices of the first outline, in mm (arcs contribute their endpoints).
+    pub outline: Vec<IpcVector2>,
+    /// Number of separate outline polygons.
+    pub outline_count: usize,
+    /// Copper-zone settings, when KiCad sent them.
+    pub clearance: Option<f64>,
+    pub min_thickness: Option<f64>,
+    /// Rule-area prohibitions, when this is a rule area.
+    pub keepout: Option<IpcKeepout>,
+}
+
+/// A graphic shape created on the board, as KiCad reported it back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcBoardGraphic {
+    pub uuid: String,
+    pub layer: String,
+    /// `segment`, `rectangle`, `circle`, `arc`, `polygon`, `bezier` or `unknown`.
+    pub shape: String,
+}
+
+/// Assembly and lock state of a placed footprint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IpcFootprintFlags {
+    pub reference: String,
+    pub uuid: String,
+    pub do_not_populate: bool,
+    pub exclude_from_bom: bool,
+    pub exclude_from_position_files: bool,
+    pub locked: bool,
+}
+
+/// Requested changes to a placed footprint's flags; `None` leaves one alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FootprintFlagsEdit {
+    pub do_not_populate: Option<bool>,
+    pub exclude_from_bom: Option<bool>,
+    pub exclude_from_position_files: Option<bool>,
+    pub locked: Option<bool>,
+}
+
+/// Requested changes to an existing zone; `None` leaves a setting alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZoneEdit {
+    pub name: Option<String>,
+    pub priority: Option<u32>,
+    pub clearance_mm: Option<f64>,
+    pub min_thickness_mm: Option<f64>,
+    /// A new outline; replaces every existing outline polygon.
+    pub points: Option<Vec<(f64, f64)>>,
+    pub locked: Option<bool>,
+}
+
+/// What a rule area keeps out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IpcKeepout {
+    pub copper: bool,
+    pub vias: bool,
+    pub tracks: bool,
+    pub pads: bool,
+    pub footprints: bool,
+}
+
 /// A graphic item inside a placed footprint — silkscreen, fabrication, or
 /// courtyard artwork, not a pad.
 ///
@@ -772,4 +931,51 @@ pub enum IpcFlipOutcome {
         requested_layer: String,
         reason: String,
     },
+}
+
+#[cfg(test)]
+mod arc_length_tests {
+    use super::arc_length_mm;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn a_semicircle_and_a_quarter_circle_measure_as_r_theta() {
+        // Radius 5 about the origin: (5,0) -> (0,5) -> (-5,0) is a semicircle.
+        assert!((arc_length_mm((5.0, 0.0), (0.0, 5.0), (-5.0, 0.0)) - 5.0 * PI).abs() < 1e-9);
+        // (5,0) -> 45° -> (0,5) is a quarter circle.
+        let m = 5.0 * (PI / 4.0).cos();
+        assert!((arc_length_mm((5.0, 0.0), (m, m), (0.0, 5.0)) - 2.5 * PI).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_major_arc_is_measured_when_mid_lies_on_it() {
+        // (5,0) -> (-5,0) -> (0,-5) runs three quarters of the way round.
+        assert!((arc_length_mm((5.0, 0.0), (-5.0, 0.0), (0.0, -5.0)) - 7.5 * PI).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_nearly_straight_arc_keeps_its_precision() {
+        // A 100 mm chord bulging by one micron: the arc is longer than the
+        // chord by 8·s²/(3·c) ≈ 2.7e-11 mm, and must not collapse to zero or
+        // drift by percent.
+        let length = arc_length_mm((0.0, 0.0), (50.0, 1e-6), (100.0, 0.0));
+        assert!((length - 100.0).abs() < 1e-9, "{length}");
+        // A 1 mm sagitta on the same chord, against the closed form.
+        let (c, sagitta) = (100.0_f64, 1.0_f64);
+        let radius = (c * c / 4.0 + sagitta * sagitta) / (2.0 * sagitta);
+        let expected = 2.0 * radius * (c / (2.0 * radius)).asin();
+        let length = arc_length_mm((0.0, 0.0), (50.0, sagitta), (100.0, 0.0));
+        assert!((length - expected).abs() < 1e-9, "{length} vs {expected}");
+    }
+
+    #[test]
+    fn a_closed_three_point_arc_measures_out_and_back() {
+        // start == end cannot state a circle; it is measured as the two legs.
+        assert!((arc_length_mm((0.0, 0.0), (3.0, 4.0), (0.0, 0.0)) - 10.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn collinear_points_measure_as_a_straight_run() {
+        assert!((arc_length_mm((0.0, 0.0), (1.0, 0.0), (3.0, 0.0)) - 3.0).abs() < 1e-12);
+    }
 }

@@ -3,6 +3,50 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: kicad-cli export surface, schematic flags, and live via/zone tools (minor release)
+
+Additive unless stated. Forty-three tools and three toolsets (`pcb_zones`,
+`sch_drawing`, `library_edit`) are new; `CHANGELOG.md` lists them.
+
+Behaviour that changed on existing tools:
+
+- `export_3d` writes into a staging directory and publishes only a non-empty
+  file produced by that call, so an existing `output` is now **replaced**.
+  `format` is a closed list (`step`, `stpz`, `vrml`, `glb`, `brep`, `stl`,
+  `ply`, `u3d`, `xao`, `3dpdf`, plus the aliases `stp`, `wrl`, `gltf`,
+  `pdf3d`); any other string is refused at dispatch. A geometry option the VRML
+  exporter lacks is refused rather than dropped. The response's `format` is
+  the kicad-cli subcommand that ran.
+- `generate_netlist` is staged the same way: a stale file at `output` can no
+  longer be reported as this run's netlist. `format` is a closed list of the
+  eight kicad-cli formats and the spellings previously mapped (`kicadsexpr`,
+  `sexp`, `xml`, `orcad`). The response gains `bytes`, and `format` is the
+  kicad-cli value.
+- `get_board_2d_view` renders into a private temporary directory instead of
+  `<board>.render.png` beside the board.
+- `get_schematic_component`, `list_schematic_components` and every
+  component-mutation readback gain `dnp`, `in_bom`, `on_board` and
+  `exclude_from_sim`, top-level and per unit.
+- `export_position_file` gains `exclude_dnp` in its response.
+- `route_trace` and `add_via` report the item as the board holds it after the
+  commit, not the request: `net` (and for a via `x`, `y`, `drill`, `pad_size`)
+  are observed values, `uuid` is new, and `requested_net` plus `warning`
+  appear when KiCad placed the item on a different net. `add_via` gains
+  `via_type`, `start_layer` and `end_layer`.
+- `query_zones` and `delete_zone` moved from the `pcb_routing` toolset to the
+  new `pcb_zones` toolset. A call made with only `pcb_routing` loaded is
+  answered with the usual "tool is in toolset …" redirect.
+- `edit_component` returns `dnp`, `exclude_from_bom`,
+  `exclude_from_position_files`, `locked` and `uuid` beside its former fields.
+- `get_text_variables` / `set_text_variables` and the title-block tools take
+  the board path; the schematic title block is a separate pair of tools.
+- Text-variable overrides are passed as `variables: [{ "name", "value" }]`, a
+  list of closed records, on the exporters that accept them.
+
+Not offered, with the reason measured on kicad-cli 10.0.7: descending BOM sort
+(`--sort-asc` aborts the export in every spelling) and a negative
+`user_origin` (kicad-cli reads the value as an option).
+
 ## Unreleased: omitted rectangular symbol pin coordinates are distributed (patch release)
 
 `create_symbol` no longer places every coordinate-less rectangular-unit pin at

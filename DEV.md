@@ -75,7 +75,7 @@ Konnect/
 │   │           ├── stdio.rs         # Line-by-line JSON-RPC over stdin/stdout (default)
 │   │           └── http.rs          # Streamable HTTP: POST + GET (SSE) on /mcp (transport = "http" / "both")
 │   │
-│   ├── konnect-core/          # All tool logic (21 toolsets)
+│   ├── konnect-core/          # All tool logic (24 toolsets)
 │   │   └── src/
 │   │       ├── mcp/
 │   │       │   ├── protocol.rs      # MCP JSON-RPC 2.0 types
@@ -90,27 +90,35 @@ Konnect/
 │   │           ├── board_source.rs   # board_source selector: live-vs-saved board reads + provenance
 │   │           ├── live_board.rs     # what KiCad's answer proves about one board, shared by read and write gates
 │   │           ├── cli.rs            # kicad-cli v10 subprocess wrapper (verified against actual binary)
+│   │           ├── cli_ext.rs        # the rest of kicad-cli: option parsers, 3D formats, render camera, drill, stats, import, jobsets, library SVG, format upgrade
 │   │           ├── svg_import.rs     # SVG parsing + Bezier flattening for import_svg_logo (usvg-backed)
 │   │           ├── project.rs        # 7 tools (incl. open_schematic_viewer)
-│   │           ├── sch_components.rs # 18 tools (component placement with lib_symbols embedding)
+│   │           ├── sch_components.rs # 20 tools (placement with lib_symbols embedding, mirror, DNP/BOM/board/sim flags)
 │   │           ├── sch_wiring.rs     # 20 tools (incl. connect_pins, power symbol embedding)
 │   │           ├── sch_analysis.rs   # 15 tools (union-find net graph, connectivity)
 │   │           ├── sch_batch.rs      # 12 tools (single-read/single-write atomic operations)
-│   │           ├── sch_export.rs     # 7 tools (SVG/PDF/netlist/ERC/PCB sync)
+│   │           ├── sch_drawing.rs    # 5 tools (graphics, text boxes, directive labels, bus aliases, net rename)
+│   │           ├── sch_export.rs     # 10 tools (SVG/PDF/PNG/netlist/ERC/PCB sync); + simulation.rs = 11
+│   │           ├── simulation.rs     # run_spice_simulation: KiCad netlist -> ngspice batch run -> ASCII rawfile
 │   │           ├── sch_bus.rs        # 4 tools (buses, bus entries, pin fan-out)
 │   │           ├── pcb_sync.rs       # update_pcb_from_schematic: pure planner + one-commit IPC apply
-│   │           ├── sch_hierarchy.rs  # 14 tools (typed Sheet model, sheet-file creation and page size, sheet CRUD + hierarchy/page queries + pin lifecycle)
-│   │           ├── pcb_board.rs      # 11 tools (S-expr file editing, IPC fallback, SVG logo import)
-│   │           ├── pcb_components.rs # 20 tools (IPC real-time + safe headless single-placement fallback)
+│   │           ├── sch_hierarchy.rs  # 14 tools (sheet files, sheet CRUD, hierarchy/page queries, pin lifecycle); + sch_title_block.rs = 16
+│   │           ├── sch_title_block.rs # schematic title block get/set (text-level splice, CRLF-safe)
+│   │           ├── pcb_board.rs      # 14 tools (outline, graphics on any layer, pours with fill settings, IPC-first with file fallback); + pcb_live_state.rs = 20
+│   │           ├── pcb_live_state.rs # PCB title block, text variables, grid/drill origins (pcb_board); add_drc_marker (verification)
+│   │           ├── pcb_components.rs # 20 tools (IPC real-time + safe headless single-placement fallback, footprint flags)
 │   │           ├── pcb_footprint_update.rs # library refresh planner + one-commit IPC apply
-│   │           ├── pcb_routing.rs    # 15 tools (traces, vias, nets, netclasses, SES import)
-│   │           ├── pcb_export.rs     # 14 tools (Gerber, PDF, 3D, Specctra DSN, DRC, DXF/GenCAD/IPC-2581/ODB++)
-│   │           ├── library.rs        # 17 tools (symbol/footprint library management)
+│   │           ├── pcb_routing.rs    # 20 tools (traces, arcs, paths, via types, net lengths, netclasses, SES import)
+│   │           ├── pcb_zones.rs      # 4 tools (list/edit/delete zones, rule areas) + on_live_board, the shared live-board gate
+│   │           ├── pcb_export.rs     # 19 tools (Gerber, drill, PDF, 3D, Specctra DSN, DRC, stats, import, jobsets, format upgrade)
+│   │           ├── library.rs        # 19 tools (symbol/footprint library management, SVG plots)
+│   │           ├── library_edit.rs   # 5 tools (pads, footprint delete, symbol properties, symbol copy)
 │   │           ├── footprint_graphics.rs # footprint primitive validation, inspection, and atomic edits
 │   │           ├── footprint_metadata.rs # footprint description, tags, and attribute edits
 │   │           ├── footprint_models.rs # footprint 3D model validation and atomic edits
 │   │           ├── integration.rs    # 9 tools (JLCPCB SQLite, Freerouting MCP, datasheets)
-│   │           ├── verification.rs   # 10 tools (DRC, design rules, KiCAD UI)
+│   │           ├── verification.rs   # 10 tools (DRC, design rules, KiCAD UI); + pcb_live_state.rs + drc_rules.rs = 15
+│   │           ├── drc_rules.rs      # custom DRC rules (.kicad_dru) verified by a KiCad canary run; DRC/ERC severities
 │   │           ├── config.rs         # 7 tools (user/project config, design rules)
 │   │           ├── design_review.rs  # 6 tools (decoupling/connection/power/DFM audits)
 │   │           ├── templates.rs      # 4 tools (6 built-in reference circuit templates)
@@ -262,7 +270,9 @@ request may still inspect that snapshot, and says so in its `reason`.
 broader per-tool inventory is tracked in #574.
 
 ### kicad-cli v10 (Subprocess)
-- Verified commands: `sch erc`, `sch export svg/pdf/bom/netlist`, `pcb drc`, `pcb export gerbers/drill/pdf/svg/step/vrml/pos/ipcd356`, `pcb render`
+- Verified commands: `sch erc`, `sch export svg/pdf/bom/netlist`, `pcb drc`, `pcb export gerbers/drill/pdf/svg/step/stpz/vrml/glb/brep/stl/ply/u3d/xao/3dpdf/pos/ipcd356/stats`, `pcb render`, `pcb import`, `jobset run`, `sym export svg`, `fp export svg`
+- Option parsing for those commands lives in `tools/cli_ext.rs`: each tool argument maps to exactly one kicad-cli flag, a malformed value is refused before the process starts, and an option the chosen command lacks is refused rather than dropped
+- Measured quirks (10.0.7): `--sort-asc` aborts `sch export bom`; `pcb render` camera vectors must be separate arguments (`--rotate -45,0,45`, not `--rotate=…`); `jobset run` resolves relative output paths against its working directory and exits 0 without running anything when the jobset has no output
 - Removed in v10: `sch annotate` (reimplemented in Rust), `pcb sync`, `pcb export/import specctra`
 - Version format: `20250610`
 
@@ -366,7 +376,7 @@ Source: [`crates/konnect-core/src/observability.rs`](crates/konnect-core/src/obs
 
 ## Tool Routing (Starter Kit + On-Demand Loading)
 
-The server does NOT expose all 228 tools (235 total with the 7 meta-tools) in `tools/list` by default — that would cost ~23K tokens of context on every listing. Instead:
+The server does NOT expose all 271 tools (278 total with the 7 meta-tools) in `tools/list` by default — that would cost ~23K tokens of context on every listing. Instead:
 
 - **Startup**: only `STARTER_KIT` toolsets are pre-loaded (see `router/registry.rs::STARTER_KIT`). Currently: `project`, `config`. Combined with the 7 meta-tools, baseline `tools/list` is 21 tools ≈ 2K tokens.
 - **On demand**: the LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose a toolset's tools in subsequent `tools/list` responses. `unload_toolset(name)` prunes them when the task shifts.
@@ -419,6 +429,7 @@ Run all: `PROTOC=<path> cargo test --workspace --lib --tests`
 | `konnect-schematic-editor` tests | Typed schematic model + round-tripping |
 | `konnect-ipc` unit tests | Protobuf builders, client message construction, rigid-body child transform |
 | `crates/konnect/tests/` | Protocol over stdio, doc/asset count guards, transaction CLI, `#[ignore]`d live-KiCAD tests |
+| `crates/konnect/tests/e2e_cli_extensions.rs` | `#[ignore]`d end-to-end checks against a real kicad-cli — exports, import, jobsets, title block, flags, mirroring, schematic drawing, custom DRC rules and severities, library edits, text variables, and (when ngspice is installed) simulation: `cargo test -p konnect --test e2e_cli_extensions -- --ignored` |
 
 `schematic-viewer` is **excluded from the workspace** (`Cargo.toml`'s `[workspace] exclude`) since
 it's a Tauri app built separately, so `cargo test --workspace` never touches it. **CI does**: the
@@ -449,14 +460,51 @@ direct handler calls still require checked readers for their domain rules.
 4. If the new tool belongs in the default-available set, add its toolset to `registry.rs::STARTER_KIT`
 5. Run `cargo check` and re-run the tool-directory extraction (see `tool-directory.md` header) to keep the docs in sync
 
+## Notes From The 2026.11.26 Release
+
+Things a contributor needs to know that the code alone does not make obvious.
+The user-facing list is in `CHANGELOG.md`.
+
+- **A toolset is capped at 20 tools** (`router/mod.rs`). `pcb_routing`,
+  `sch_components`, `pcb_components`, `sch_wiring` and `pcb_board` are at the
+  cap. New zone tools went into `pcb_zones`, schematic drawing into
+  `sch_drawing`, library editing into `library_edit`.
+- **A toolset can be assembled from several modules.** `registry.rs` extends
+  `pcb_board`, `verification` and `sch_export` with tools defined in
+  `pcb_live_state.rs`, `drc_rules.rs` and `simulation.rs`; `sch_hierarchy`
+  inserts the tools of `sch_title_block.rs`.
+- **Live-board tools go through `pcb_zones::on_live_board`.** It keeps each
+  failure distinct — unreachable KiCad, wrong board, a request refused on its
+  merits, an uncertain mutation — where the older per-file `ipc!` macros
+  flatten most of them into "KiCad must be running".
+- **Create, then read back.** KiCad's reply to `CreateItems` is the item as
+  sent. After the commit, copper that touches another net's copper takes that
+  net, so `route_trace`, `route_path`, `route_arc` and `add_via` re-read the
+  board by UUID and warn when the net differs from the request.
+- **`parse_sexp_shared` (tools/mod.rs)** caches the last few parsed sheets,
+  keyed by the full text. One schematic edit parses the same text in several
+  steps; use it instead of `parse_sexp` when a step only reads the tree.
+  `indexed_uuid_items_from_tree` reuses that tree instead of parsing every
+  block again.
+- **KiCad accepts-then-ignores in several places.** One unparseable custom DRC
+  rule disables all of them silently; `jobset run` exits 0 having run nothing;
+  the API accepts a zone's lock state without applying it. Where that can
+  happen, the tool asks KiCad a question whose answer it can observe
+  (`drc_rules::kicad_accepts` runs a canary rule) or compares a read-back.
+- **Input schemas stay closed.** A caller-keyed map is refused by the router's
+  schema test; text variables are therefore a list of `{name, value}` records
+  and title-block comments an object with the nine fixed keys.
+- **A backticked snake_case word in a bundled skill is read as a tool name**
+  by `asset_references.rs`. Write field names in prose there.
+
 ## Current Stats
 
-- **21 toolsets, 228 tools** + 7 meta-tools (4 routing + 2 observability + 1 runtime diagnostic — see `tool-directory.md`)
+- **24 toolsets, 271 tools** + 7 meta-tools (4 routing + 2 observability + 1 runtime diagnostic — see `tool-directory.md`)
 - The standalone Unix executable adds one conditional stdio maintenance meta-tool,
   `reload_server`; it is not registered for an embedded server, HTTP, mixed
   transport, or Windows.
 - Baseline `tools/list`: 21 tools / ~2K tokens (starter kit + meta-tools)
-- Full-catalog `tools/list` (all loaded): 235 tools (228 registered + 7 meta) / ~25K tokens
+- Full-catalog `tools/list` (all loaded): 278 tools (271 registered + 7 meta) / ~25K tokens
 - **0 IPC stubs** (all protobuf methods implemented)
 - **0 unimplemented tools**
 - **Specctra DSN/SES are PCB-editor operations**, not `kicad-cli` commands.

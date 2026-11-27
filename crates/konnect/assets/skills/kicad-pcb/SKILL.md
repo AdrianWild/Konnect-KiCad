@@ -253,6 +253,32 @@ geometry field is unavailable evidence, not a zero-size pad.
 | `route_differential_pair` | Matched-length USB/LVDS/Ethernet pairs      |
 | `add_via`                 | Layer transition                            |
 | `create_netclass`         | Define width/clearance rules for net groups |
+| `query_vias` / `query_zones` | List vias and zones (pours, rule areas) with the UUIDs the delete tools take |
+| `delete_via` / `delete_zone` | Remove one via or zone by UUID, verified by read-back |
+| `get_net_lengths`         | Routed length, segment, arc and via counts per net |
+
+`add_via` makes a through via by default; pass `via_type` (`blind`, `buried`,
+`micro`) with `start_layer` and `end_layer` for the others. `route_path` lays a
+whole run with its corners as one undo step, and `route_arc` a curved segment.
+Every routing tool answers with what the board holds afterwards: if the
+response carries a warning and the net that was requested, KiCad put the copper on
+another net because it touches that net — treat it as a short and fix the
+coordinates.
+
+Keepouts are rule areas: `add_rule_area` (toolset `pcb_zones`), with
+`edit_zone` to change a zone in place. `add_board_graphic` draws on any layer,
+which is how a non-rectangular outline or a cutout goes on Edge.Cuts.
+
+Rules beyond the board-level ones — matched length, skew, differential-pair
+gap, via count, per-class clearance — are custom DRC rules:
+`set_custom_drc_rule` (toolset `verification`). It asks KiCad whether it
+accepts the rule before writing it, because KiCad silently ignores the whole
+rules file when one rule does not parse.
+
+Use `get_net_lengths` to compare the two nets of a differential pair or the
+members of a bus after routing, and to spot an unrouted net (name it in `nets`:
+it is reported at zero length rather than left out). To change a pour's outline
+or settings, `delete_zone` it and `add_zone` it again, then `refill_zones`.
 
 ### route_pad_to_pad
 

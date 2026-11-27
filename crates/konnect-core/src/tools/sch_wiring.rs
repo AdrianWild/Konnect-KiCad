@@ -1187,7 +1187,10 @@ pub(crate) fn carry_no_connects(
         return Ok(Vec::new());
     }
     let after_source = sch.to_source();
-    let (Ok(before), Ok(after)) = (parse_sexp(before_source), parse_sexp(&after_source)) else {
+    let (Ok(before), Ok(after)) = (
+        crate::tools::parse_sexp_shared(before_source),
+        crate::tools::parse_sexp_shared(&after_source),
+    ) else {
         return Err(no_connect_carry_unreadable(path));
     };
     let carries =
@@ -1277,7 +1280,10 @@ pub(crate) fn reconcile_junctions_for_placement(
         return (after, 0, 0);
     }
 
-    let (Ok(before_tree), Ok(after_tree)) = (parse_sexp(before), parse_sexp(&after)) else {
+    let (Ok(before_tree), Ok(after_tree)) = (
+        crate::tools::parse_sexp_shared(before),
+        crate::tools::parse_sexp_shared(&after),
+    ) else {
         return (after, 0, 0);
     };
     let before_pins = crate::tools::all_pin_endpoints(&before_tree);

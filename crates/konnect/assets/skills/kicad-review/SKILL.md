@@ -354,3 +354,21 @@ Present findings grouped by severity with actionable fix suggestions:
 9. **Re-run after fixes** — always verify fixes resolved the issue and created no new ones
 10. **Document waivers** — if user explicitly waives a warning, note it in the report
 11. **Never soften `INCOMPLETE`** — partial or failed coverage is not a passing review
+
+## Rules and findings in KiCad itself
+
+Two things make a review's results last beyond the conversation:
+
+- A requirement the board must keep meeting — a matched pair, a clearance for
+  one net class, no vias under a part — belongs in a custom DRC rule
+  (`set_custom_drc_rule`), so every later DRC run checks it. Call
+  `list_custom_drc_rules` first: KiCad ignores all custom rules, silently, when
+  one of them does not parse, and that tool reports whether the file is in
+  force.
+- A finding at a place on the board can be put in KiCad's own DRC panel with
+  `add_drc_marker`, where the user can click to it. Markers are cleared by
+  KiCad's next DRC run, so add them after `run_drc`, not before.
+
+`get_net_lengths` gives routed length and via count per net for length and
+skew checks, and `run_spice_simulation` checks a bias point or a filter corner
+against the schematic's own values.

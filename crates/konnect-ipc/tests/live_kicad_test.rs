@@ -918,6 +918,7 @@ fn adding_a_zone_creates_it_on_the_live_board() {
             name,
             priority: 2,
             connection: ZoneConnectionStyle::ZcsFull,
+            extras: Default::default(),
         })
         .expect("add_zone reported an error");
 

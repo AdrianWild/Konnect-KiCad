@@ -169,6 +169,82 @@ KiCad 10 compatibility path, not a substitute for the executable IPC plugin or
 the KiCad 11 architecture; strict SES planning and atomic IPC apply never pass
 through Python.
 
+### Extended kicad-cli surface
+
+`tools/cli_ext.rs` covers what kicad-cli 10 offers beyond the fixed exports:
+all ten 3-D formats with their geometry, filter and origin options; the 3-D
+renderer's camera; drill files with maps, reports and Gerber-format output;
+board statistics; conversion of PADS, Altium, Eagle, CADSTAR, Fabmaster, P-CAD
+and SolidWorks boards; jobsets; symbol and footprint SVG plots; and design
+variants and text-variable overrides on the exporters that accept them.
+
+The rules are the same as for the older wrappers. An artifact is staged and
+published only when kicad-cli wrote a non-empty file in that call. A value
+that kicad-cli would read as an option is refused. An option the selected
+command does not have — a geometry option with the VRML exporter, a CSV filter
+with the Gerber placement format — is refused, never silently dropped.
+`import_pcb` never replaces an existing file. `run_jobset` runs in the project
+directory and reports a run in which kicad-cli printed no job summary as
+unconfirmed rather than successful.
+
+### Live board queries and edits
+
+`query_vias`, `query_zones` and `get_net_lengths` read the board KiCad holds
+open and change nothing. `get_net_lengths` fetches tracks, arcs and vias in one
+`GetItems` request so its sums describe a single board state.
+
+`delete_via` and `delete_zone` follow `delete_trace`: the id is proven to be an
+item of that kind before `DeleteItems` is sent, and the result is decided by
+reading the board again. "KiCad accepted the delete and still lists the item"
+is reported as an uncertain mutation, not as a connection failure.
+
+The tools that create copper — `route_trace`, `route_path`, `route_arc`,
+`add_via` — read the new items back by UUID after the commit. KiCad's reply to
+a create is the item as it was sent; once committed, copper that touches copper
+of another net takes that net. The response therefore states the net the board
+holds, with `requested_net` and a `warning` when it is not the one asked for.
+
+A via's kind is checked against its span before anything is sent: a through
+via joins both outer layers, a blind via exactly one, a buried via none. The
+span is resolved against the board's enabled copper layers, so a layer the
+board does not have, or a span given bottom-to-top, is refused.
+
+`add_rule_area`, `edit_zone`, `add_board_graphic`, `edit_component`'s flags,
+`set_board_title_block`, `set_board_origin` and `add_drc_marker` are live-only
+and answer with what KiCad reports afterwards. Two limits were measured on
+KiCad 10.0.7: the API accepts a zone's lock state and does not apply it, so
+`edit_zone` does not offer it; and the standalone PCB editor does not serve
+text variables, so `set_text_variables` uses the project file when the board
+is closed and refuses when that editor holds it.
+
+## Rules
+
+Custom DRC rules live in the `.kicad_dru` beside the board. KiCad reads that
+file when it runs DRC, and if **any** rule in it fails to parse — a misspelt
+property, an unknown function, an unbalanced bracket — it drops **every**
+custom rule, runs without them, prints nothing and exits 0.
+
+`set_custom_drc_rule` therefore asks KiCad before writing: the candidate rule
+is run through kicad-cli against a small embedded board together with a canary
+rule that must produce violations. Canary violations mean KiCad loaded the
+rules; none mean it rejected them, and the rule is refused. The same check on
+the whole file is reported as `kicad_accepts_file`, and
+`list_custom_drc_rules` names the rules a rejected file owes its rejection to.
+Without a usable kicad-cli the verdict is `null`, never assumed.
+
+`set_rule_severity` edits `rule_severities` in the `.kicad_pro` and, like the
+other project-file writers, refuses while KiCad holds the board.
+
+## Simulation
+
+kicad-cli has no simulate command and KiCad's own simulator is part of its
+GUI. `run_spice_simulation` has KiCad export the SPICE netlist
+(`sch export netlist --format spice`), appends one analysis and a `write` of
+an ASCII rawfile inside a `.control` block, and runs an external `ngspice -b`
+in a temporary directory. The analysis argument is accepted only as one known
+analysis word followed by plain value tokens, so it cannot start a second
+ngspice command.
+
 ## Configuration
 
 Konnect selects the first existing server configuration file in the order below

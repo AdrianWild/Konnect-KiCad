@@ -5,7 +5,24 @@ There are no promised dates: an item ships when its contract, implementation,
 and evidence agree. Opening or updating an issue is the best way to influence
 priority.
 
-This roadmap reflects `upstream/main` at
+**Fork status.** This repository continues from upstream v0.13.0 and is
+versioned by date; the current release is 2026.11.26 (see
+[CHANGELOG.md](CHANGELOG.md)). That release delivered, from the lists below:
+schematic title-block support (#714's scope); the mirror tool for placed
+symbols (part of #450/#613); rule areas (#715); kicad-cli design variants and
+jobsets (section 5 deferred them until kicad-cli exposed a stable contract,
+which 10.0.7 does); blind, buried and micro vias, arc tracks and multi-layer
+zones (section 3's board-layer workflow, on the live board); custom DRC rules;
+library pad and symbol-property editing; and SPICE simulation through ngspice.
+
+Still open in this fork, in priority order: teardrops, dimensions and groups;
+editing a symbol's pins and graphics; custom and chamfered pad shapes;
+schematic images; a Freerouting round trip beyond two layers (#449); stackup
+editing (blocked: KiCad 10 declares the API command and does not implement
+it); and live schematic editing (blocked: KiCad has no schematic API
+commands). Issue numbers below refer to the archived upstream tracker.
+
+The remainder of this roadmap reflects `upstream/main` at
 [v0.13.0](https://github.com/mixelpixx/Konnect/releases/tag/v0.13.0).
 Release notes describe what shipped; this file describes the remaining user
 outcomes and the architectural boundaries that constrain them. Priorities are

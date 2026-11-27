@@ -1954,13 +1954,20 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "edit_component",
-            "Update the value or other properties of a placed footprint via KiCAD IPC.",
+            "Update a placed footprint on the live board via KiCAD IPC: its value, and its \
+             assembly and lock flags — Do-Not-Populate, exclude from the BOM, exclude from \
+             position (pick-and-place) files, and locked against moves. A flag that is omitted \
+             is left as it is. Returns the footprint's flags read back from the board.",
             json!({
                 "type": "object",
                 "properties": {
                     "board":     { "type": "string" },
                     "reference": { "type": "string" },
-                    "value":     { "type": "string", "description": "New value string (optional)" }
+                    "value":     { "type": "string", "description": "New value string (optional)" },
+                    "dnp": { "type": "boolean", "description": "true = Do Not Populate" },
+                    "exclude_from_bom": { "type": "boolean" },
+                    "exclude_from_position_files": { "type": "boolean", "description": "true = leave out of pick-and-place files" },
+                    "locked": { "type": "boolean", "description": "true = lock the footprint against moves in the editor" }
                 },
                 "required": ["board", "reference"]
             }),
@@ -2163,13 +2170,30 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "get_board_2d_view",
-            "Render the board with kicad-cli and return it as a base64 PNG. Note this is              kicad-cli's 3-D board render viewed from the top, not a layer plot -- there is              no layer selection. Use export_svg for layer-aware 2-D output.",
+            "Render the board with kicad-cli and return it as a base64 PNG. Note this is \
+             kicad-cli's 3-D board render, not a layer plot -- there is no layer selection \
+             (use export_svg for layer-aware 2-D output). Defaults to a top view; `side`, \
+             `rotate`, `zoom` and `perspective` move the camera, e.g. side 'bottom' to inspect \
+             the back or rotate [-45, 0, 45] for an isometric view.",
             json!({
                 "type": "object",
                 "properties": {
                     "board":  { "type": "string" },
                     "width":  { "type": "integer", "default": 800, "description": "Render width in pixels, clamped to 100-4000 (kept small since the image lands in LLM context, raise it when detail matters)" },
-                    "height": { "type": "integer", "default": 600, "description": "Render height in pixels, clamped to 100-4000" }
+                    "height": { "type": "integer", "default": 600, "description": "Render height in pixels, clamped to 100-4000" },
+                    "side": { "type": "string", "enum": ["top", "bottom", "left", "right", "front", "back"], "default": "top", "description": "Which side to look from." },
+                    "rotate": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Rotate the board [x, y, z] in degrees, e.g. [-45, 0, 45] for an isometric view." },
+                    "zoom": { "type": "number", "exclusiveMinimum": 0, "description": "Camera zoom factor. Default 1." },
+                    "pan": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Pan the camera [x, y, z]." },
+                    "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Rotation pivot [x, y, z] relative to the board centre, in centimetres." },
+                    "perspective": { "type": "boolean", "default": false, "description": "Perspective projection instead of orthogonal." },
+                    "quality": { "type": "string", "enum": ["basic", "high", "user"], "default": "basic", "description": "Render quality. 'high' ray-traces and is much slower." },
+                    "background": { "type": "string", "enum": ["default", "transparent", "opaque"], "description": "Image background. Default: transparent for PNG." },
+                    "floor": { "type": "boolean", "default": false, "description": "Enable floor, shadows and post-processing." },
+                    "preset": { "type": "string", "description": "Appearance preset: 'follow_pcb_editor', 'follow_plot_settings', or a user-defined preset name." },
+                    "use_board_stackup_colors": { "type": "boolean", "default": false, "description": "Use the colours defined in the board stackup instead of the preset's." },
+                    "variant": super::cli_ext::variant_schema(),
+                    "variables": super::cli_ext::variables_schema()
                 },
                 "required": ["board"]
             }),
@@ -2680,6 +2704,64 @@ async fn handle_edit_component(
         ipc!(ctx, args, |c| c
             .set_footprint_value(&reference_for_ipc, &value_for_ipc));
     }
+    let mut edit = konnect_ipc::FootprintFlagsEdit::default();
+    for (field, slot) in [
+        ("dnp", &mut edit.do_not_populate),
+        ("exclude_from_bom", &mut edit.exclude_from_bom),
+        (
+            "exclude_from_position_files",
+            &mut edit.exclude_from_position_files,
+        ),
+        ("locked", &mut edit.locked),
+    ] {
+        match super::pcb_zones::flag_arg(args, field) {
+            Ok(value) => *slot = value,
+            Err(error) => return Ok(error),
+        }
+    }
+    let board = get_path(args, "board")?;
+    let flags_reference = reference.clone();
+    let flags = match super::pcb_zones::on_live_board(ctx, &board, move |c, document| {
+        if edit == konnect_ipc::FootprintFlagsEdit::default() {
+            // Nothing to set: report the flags the board holds.
+            Ok(c.get_footprint_flags_in(document)?
+                .into_iter()
+                .find(|flags| flags.reference == flags_reference))
+        } else {
+            c.set_footprint_flags_in(document, &flags_reference, &edit)
+        }
+    })
+    .await?
+    {
+        Ok(flags) => flags,
+        Err(refusal) => return Ok(refusal),
+    };
+    let Some(flags) = flags else {
+        return Ok(CallToolResult::error(format!(
+            "Footprint '{reference}' not found on the board; nothing was changed."
+        )));
+    };
+    // What was asked must be what the board now says.
+    for (name, requested, observed) in [
+        ("dnp", edit.do_not_populate, flags.do_not_populate),
+        (
+            "exclude_from_bom",
+            edit.exclude_from_bom,
+            flags.exclude_from_bom,
+        ),
+        (
+            "exclude_from_position_files",
+            edit.exclude_from_position_files,
+            flags.exclude_from_position_files,
+        ),
+        ("locked", edit.locked, flags.locked),
+    ] {
+        if requested.is_some_and(|requested| requested != observed) {
+            return Ok(crate::tools::ipc_uncertain_result(&format!(
+                "KiCad accepted the edit of '{reference}' but '{name}' read back as {observed}"
+            )));
+        }
+    }
     let lookup_reference = reference.clone();
     let fp = ipc!(ctx, args, |c| {
         c.get_footprint(&lookup_reference)?
@@ -2688,7 +2770,12 @@ async fn handle_edit_component(
     Ok(CallToolResult::json(&json!({
         "reference": fp.reference,
         "value": fp.value,
-        "footprint": fp.footprint
+        "footprint": fp.footprint,
+        "dnp": flags.do_not_populate,
+        "exclude_from_bom": flags.exclude_from_bom,
+        "exclude_from_position_files": flags.exclude_from_position_files,
+        "locked": flags.locked,
+        "uuid": flags.uuid
     })))
 }
 
@@ -3930,10 +4017,26 @@ async fn handle_get_board_2d_view(
     let width = args["width"].as_u64().unwrap_or(800).clamp(100, 4000) as u32;
     let height = args["height"].as_u64().unwrap_or(600).clamp(100, 4000) as u32;
 
-    let tmp = board_path.with_extension("render.png");
-    super::cli::render_pcb_png(&ctx.config.kicad_cli, &board_path, &tmp, width, height).await?;
+    let flags = match super::cli_ext::render_flags_from(args) {
+        Ok(flags) => flags,
+        Err(error) => return Ok(error),
+    };
+
+    // Render into a private scratch directory: a fixed name beside the board
+    // could overwrite a user's file, and a stale one could be read back as if
+    // this call had produced it.
+    let scratch = tempfile::tempdir()?;
+    let tmp = scratch.path().join("render.png");
+    super::cli_ext::render_pcb(
+        &ctx.config.kicad_cli,
+        &board_path,
+        &tmp,
+        width,
+        height,
+        &flags,
+    )
+    .await?;
     let bytes = tokio::fs::read(&tmp).await?;
-    let _ = tokio::fs::remove_file(&tmp).await;
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(CallToolResult::image(b64, "image/png"))

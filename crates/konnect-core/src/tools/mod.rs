@@ -8,10 +8,12 @@ mod board_source;
 mod board_source_contract_tests;
 mod board_stackup;
 pub mod cli;
+pub mod cli_ext;
 pub mod config;
 pub(crate) mod cross_probe;
 pub mod design_review;
 pub(crate) mod drc;
+pub(crate) mod drc_rules;
 pub mod editor_navigation;
 mod footprint_graphics;
 mod footprint_metadata;
@@ -20,6 +22,7 @@ pub mod integration;
 mod jlcpcb_midpoints;
 mod lcsc_packages;
 pub mod library;
+pub mod library_edit;
 mod library_footprint;
 pub(crate) mod live_board;
 pub mod manufacturing;
@@ -28,8 +31,10 @@ pub mod pcb_board;
 pub mod pcb_components;
 pub mod pcb_export;
 pub(crate) mod pcb_footprint_update;
+pub(crate) mod pcb_live_state;
 pub mod pcb_routing;
 pub(crate) mod pcb_sync;
+pub mod pcb_zones;
 mod placed_footprint_models;
 pub mod placement;
 pub mod project;
@@ -41,12 +46,15 @@ pub mod sch_batch;
 pub mod sch_bus;
 pub mod sch_components;
 pub(crate) mod sch_connectivity;
+pub mod sch_drawing;
 pub mod sch_export;
 pub mod sch_hierarchy;
+mod sch_title_block;
 pub mod sch_wiring;
 pub mod schematic_builder;
 #[cfg(test)]
 mod schematic_placement_tests;
+pub(crate) mod simulation;
 pub mod svg_import;
 pub mod templates;
 pub mod verification;
@@ -936,6 +944,117 @@ pub(crate) fn mutation_outcome_uncertain(
             "{operation} committed a schematic mutation, but immediate readback did not prove the requested result. The file at '{path}' may have changed; reload and inspect it before retrying. {reason}"
         ),
     )
+}
+
+/// Parse `content`, sharing the tree between the steps of one tool call.
+///
+/// A single-component schematic edit parses the sheet as it was three times —
+/// to resolve the component, to carry no-connect flags, and to re-judge
+/// junctions — and the edited sheet twice more. Each step is a separate
+/// function taking text, so the tree was rebuilt every time: on a 380 kB
+/// sheet, parsing was about a third of the whole edit.
+///
+/// The cache is keyed by the text itself and compared in full, never by a
+/// hash alone, so a hit is exactly the tree `parse_sexp` would build. It holds
+/// a handful of recent sheets; small inputs are parsed directly because
+/// copying them costs as much as parsing them.
+pub(crate) fn parse_sexp_shared(
+    content: &str,
+) -> Result<Arc<konnect_sexp::SexpNode>, konnect_sexp::SexpError> {
+    const MIN_CACHED_BYTES: usize = 16 * 1024;
+    const CAPACITY: usize = 4;
+    type Entry = (String, Arc<konnect_sexp::SexpNode>);
+    static CACHE: std::sync::Mutex<std::collections::VecDeque<Entry>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
+
+    if content.len() < MIN_CACHED_BYTES {
+        return konnect_sexp::parse_sexp(content).map(Arc::new);
+    }
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((_, tree)) = cache
+            .iter()
+            .find(|(text, _)| text.len() == content.len() && text == content)
+        {
+            return Ok(tree.clone());
+        }
+    }
+    // Parsed outside the lock: two callers may both parse a new sheet, which
+    // costs time once and is otherwise harmless.
+    let tree = Arc::new(konnect_sexp::parse_sexp(content)?);
+    if let Ok(mut cache) = CACHE.lock() {
+        if cache.len() == CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back((content.to_owned(), tree.clone()));
+    }
+    Ok(tree)
+}
+
+#[cfg(test)]
+mod shared_parse_tests {
+    use super::parse_sexp_shared;
+    use std::sync::Arc;
+
+    fn sheet(tag: &str) -> String {
+        // Large enough to be cached.
+        let mut text = format!("(kicad_sch (uuid \"{tag}\")");
+        for index in 0..2000 {
+            text.push_str(&format!("\n\t(wire (pts (xy {index} 0) (xy {index} 1)))"));
+        }
+        text.push_str("\n)\n");
+        text
+    }
+
+    #[test]
+    fn the_same_text_shares_one_tree_and_different_text_never_does() {
+        let a = sheet("a");
+        let first = parse_sexp_shared(&a).unwrap();
+        let second = parse_sexp_shared(&a.clone()).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "equal text should share a tree"
+        );
+        assert_eq!(*first, konnect_sexp::parse_sexp(&a).unwrap());
+
+        // Same length, one byte different: a different tree, parsed afresh.
+        let b = sheet("b");
+        assert_eq!(a.len(), b.len());
+        let other = parse_sexp_shared(&b).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(*other, konnect_sexp::parse_sexp(&b).unwrap());
+    }
+
+    #[test]
+    fn errors_and_small_inputs_are_not_cached() {
+        assert!(parse_sexp_shared("(unbalanced").is_err());
+        // A large sheet cut off before its closing parenthesis.
+        let whole = sheet("x");
+        let broken = whole[..whole.len() - 3].to_string();
+        assert!(konnect_sexp::parse_sexp(&broken).is_err());
+        assert!(parse_sexp_shared(&broken).is_err());
+        assert!(
+            parse_sexp_shared(&broken).is_err(),
+            "an error must stay an error"
+        );
+        let small = "(kicad_sch (uuid \"s\"))";
+        let one = parse_sexp_shared(small).unwrap();
+        let two = parse_sexp_shared(small).unwrap();
+        assert!(!Arc::ptr_eq(&one, &two));
+    }
+
+    #[test]
+    fn the_cache_forgets_old_sheets_and_still_answers_correctly() {
+        let sheets: Vec<String> = (0..8).map(|i| sheet(&format!("evict-{i}"))).collect();
+        for text in &sheets {
+            parse_sexp_shared(text).unwrap();
+        }
+        for text in &sheets {
+            assert_eq!(
+                *parse_sexp_shared(text).unwrap(),
+                konnect_sexp::parse_sexp(text).unwrap()
+            );
+        }
+    }
 }
 
 /// The reason string for a footprint file whose root is not `(footprint ...)`.

@@ -216,6 +216,41 @@ Connect multiple pins to the same net in one call. Ideal for:
 - Connecting all GND pins
 - Bus signals across multiple ICs
 
+### set_schematic_component_attributes
+
+Set Do-Not-Populate, exclude-from-BOM, exclude-from-board and
+exclude-from-simulation on one or many components in one write. These are the
+flags KiCad's BOM and position exports and the schematic-to-PCB transfer act
+on; a `DNP` custom field does nothing. `get_schematic_component` and
+`list_schematic_components` report them.
+
+### mirror_schematic_component
+
+Mirror a symbol that is already placed (`y` = left-right, `x` = top-bottom,
+`none` = remove). Like a rotation it moves pins without moving wires, so check
+connectivity afterwards.
+
+### set_schematic_title_block
+
+Set the sheet's title, date, revision, company and comment lines
+(`sch_hierarchy` toolset). The title block is per sheet file: set it on each
+sheet of a hierarchical design that should show it.
+
+### Drawing and annotation (`sch_drawing`)
+
+`add_schematic_graphic` and `add_schematic_text_box` draw boxes, lines and
+notes. `add_directive_label` puts the net of a wire into a net class, which is
+how a schematic says "this net is HV" or "this pair is USB" to the board's
+rules. `rename_schematic_net` renames every label of a net on one sheet.
+
+### run_spice_simulation
+
+Simulate the sheet with ngspice (`sch_export` toolset): `op` for a bias point,
+`dc` and `tran` for sweeps, `ac` for a frequency response. Sources must be
+simulation symbols (`Simulation_SPICE:VDC`, `VSIN`, `VPULSE`) and one net must
+be named GND or 0. Net names in results are as KiCad writes them, usually with
+a leading `/`.
+
 ### batch_edit_schematic_components
 
 Bulk-modify component properties (values, footprints, fields) across multiple components.

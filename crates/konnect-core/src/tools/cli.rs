@@ -7,6 +7,12 @@
 //! Commands validated: sch erc, sch export (bom/netlist/pdf/svg), pcb drc,
 //!   pcb export (gerbers/drill/pdf/svg/step/vrml/pos/ipcd356/dxf/gencad/ipc2581/odb),
 //!   pcb render
+//!
+//! The rest of kicad-cli 10's surface — the other 3-D formats and their
+//! geometry options, the renderer's camera, drill maps and reports, board
+//! statistics, foreign-board import, jobsets, library SVG plots — and the
+//! option parsers for the exporters here live in `cli_ext.rs`, verified
+//! against kicad-cli 10.0.7.
 
 use anyhow::{Context, Result};
 use konnect_sexp::board::{ItemOwner, UuidIndexEntry};
@@ -20,7 +26,7 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 /// Extended timeout for long operations (export, ERC, DRC).
-const LONG_TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const LONG_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn cli_failure_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
     let stdout = String::from_utf8_lossy(stdout);
@@ -381,23 +387,42 @@ pub(crate) fn resolve_cli_executable(configured: &str) -> std::path::PathBuf {
 /// not do while still exiting 0 — the parity test's "Failed to fetch schematic
 /// netlist" is one such statement — so a caller that must not mistake a silent
 /// skip for a clean result reads it.
-struct CliOutput {
-    stdout: String,
-    stderr: String,
+pub(super) struct CliOutput {
+    pub(super) stdout: String,
+    pub(super) stderr: String,
 }
 
 /// Run a kicad-cli command with arguments and capture stdout.
-async fn run_cli(cli: &str, args: &[&str], timeout_dur: Duration) -> Result<String> {
+pub(super) async fn run_cli(cli: &str, args: &[&str], timeout_dur: Duration) -> Result<String> {
     Ok(run_cli_captured(cli, args, timeout_dur).await?.stdout)
 }
 
 /// [`run_cli`], keeping stderr as well.
-async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Result<CliOutput> {
+pub(super) async fn run_cli_captured(
+    cli: &str,
+    args: &[&str],
+    timeout_dur: Duration,
+) -> Result<CliOutput> {
+    run_cli_captured_in(cli, args, timeout_dur, None).await
+}
+
+/// [`run_cli_captured`] with an explicit working directory, for the commands
+/// whose relative output paths kicad-cli resolves against the process's
+/// current directory rather than the input file (`jobset run`).
+pub(super) async fn run_cli_captured_in(
+    cli: &str,
+    args: &[&str],
+    timeout_dur: Duration,
+    working_dir: Option<&Path>,
+) -> Result<CliOutput> {
     info!("[BETA] kicad-cli {} {}", cli, args.join(" "));
 
     let exe = resolve_cli_executable(cli);
     let mut cmd = Command::new(&exe);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(dir) = working_dir {
+        cmd.current_dir(dir);
+    }
 
     #[cfg(test)]
     let child = test_support::spawn_cli(&mut cmd)
@@ -440,7 +465,7 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
 /// An export command returning success is necessary but not sufficient: KiCad
 /// can exit successfully without creating the path a caller asked for. Every
 /// path Konnect reports as an artifact passes this check first (#252).
-async fn verify_nonempty_file(path: &Path, artifact: &str) -> Result<u64> {
+pub(super) async fn verify_nonempty_file(path: &Path, artifact: &str) -> Result<u64> {
     let metadata = tokio::fs::metadata(path).await.with_context(|| {
         format!(
             "{artifact} export reported success but did not create {}",
@@ -462,7 +487,7 @@ async fn verify_nonempty_file(path: &Path, artifact: &str) -> Result<u64> {
     Ok(metadata.len())
 }
 
-fn export_staging_dir(destination: &Path) -> Result<tempfile::TempDir> {
+pub(super) fn export_staging_dir(destination: &Path) -> Result<tempfile::TempDir> {
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -477,7 +502,11 @@ fn export_staging_dir(destination: &Path) -> Result<tempfile::TempDir> {
 /// Publish a verified artifact without letting a stale destination stand in
 /// for output from the current command. The staging directory is a sibling of
 /// the destination, so every rename remains on the same filesystem.
-async fn publish_verified_file(staged: &Path, destination: &Path, artifact: &str) -> Result<u64> {
+pub(super) async fn publish_verified_file(
+    staged: &Path,
+    destination: &Path,
+    artifact: &str,
+) -> Result<u64> {
     let size = verify_nonempty_file(staged, artifact).await?;
     if let Some(parent) = destination.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -536,7 +565,7 @@ pub(crate) async fn publish_verified_bytes(
     Ok(())
 }
 
-async fn publish_verified_files(
+pub(super) async fn publish_verified_files(
     staged_files: &[PathBuf],
     output_dir: &Path,
     artifact: &str,
@@ -1002,12 +1031,27 @@ fn parse_item_pos(item: &serde_json::Value) -> Option<ReportPos> {
 /// KiCAD 10: `pcb drc --output <path> --format json --schematic-parity
 /// [--refill-zones] <input>`
 pub async fn run_drc(cli: &str, pcb: &Path, refill_zones: bool) -> Result<DrcReport> {
+    run_drc_with_options(cli, pcb, refill_zones, false).await
+}
+
+/// [`run_drc`], optionally asking KiCad to report every error on each track
+/// (`--all-track-errors`) instead of stopping at the first one per track.
+pub async fn run_drc_with_options(
+    cli: &str,
+    pcb: &Path,
+    refill_zones: bool,
+    all_track_errors: bool,
+) -> Result<DrcReport> {
     let out_path = pcb.with_extension("drc.json");
-    let args = drc_args(
+    let mut args = drc_args(
         out_path.to_str().unwrap(),
         refill_zones,
         pcb.to_str().unwrap(),
     );
+    if all_track_errors {
+        // Flags precede the positional board path.
+        args.insert(args.len() - 1, "--all-track-errors");
+    }
     let output = run_cli_captured(cli, &args, LONG_TIMEOUT).await?;
 
     let json_str = tokio::fs::read_to_string(&out_path)
@@ -1191,6 +1235,9 @@ fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
 pub struct SchematicSvgOptions<'a> {
     pub black_and_white: bool,
     pub theme: Option<&'a str>,
+    /// Further kicad-cli flags, already validated by `cli_ext`, inserted
+    /// before the input path.
+    pub extra: &'a [String],
 }
 
 fn schematic_svg_args<'a>(
@@ -1206,6 +1253,7 @@ fn schematic_svg_args<'a>(
         args.push("--theme");
         args.push(theme);
     }
+    args.extend(options.extra.iter().map(String::as_str));
     args.push(schematic);
     args
 }
@@ -1246,6 +1294,9 @@ pub async fn export_schematic_svg(
 pub struct SchematicPdfOptions {
     pub black_and_white: bool,
     pub all_sheets: bool,
+    /// Further kicad-cli flags, already validated by `cli_ext`, inserted
+    /// before the input path.
+    pub extra: Vec<String>,
 }
 
 impl Default for SchematicPdfOptions {
@@ -1253,6 +1304,7 @@ impl Default for SchematicPdfOptions {
         Self {
             black_and_white: false,
             all_sheets: true,
+            extra: Vec::new(),
         }
     }
 }
@@ -1260,7 +1312,7 @@ impl Default for SchematicPdfOptions {
 fn schematic_pdf_args<'a>(
     output: &'a str,
     schematic: &'a str,
-    options: &SchematicPdfOptions,
+    options: &'a SchematicPdfOptions,
 ) -> Vec<&'a str> {
     let mut args = vec!["sch", "export", "pdf", "--output", output];
     if options.black_and_white {
@@ -1269,6 +1321,7 @@ fn schematic_pdf_args<'a>(
     if !options.all_sheets {
         args.extend(["--pages", "1"]);
     }
+    args.extend(options.extra.iter().map(String::as_str));
     args.push(schematic);
     args
 }
@@ -1323,7 +1376,7 @@ pub struct BomOptions<'a> {
 /// asserted without a kicad-cli on the machine.
 #[cfg(test)]
 fn bom_args<'a>(output: &'a str, schematic: &'a str, options: &BomOptions<'a>) -> Vec<&'a str> {
-    bom_args_with_ref_range_delimiter(output, schematic, options, None)
+    bom_args_with_ref_range_delimiter(output, schematic, options, None, &[])
 }
 
 fn bom_args_with_ref_range_delimiter<'a>(
@@ -1331,6 +1384,7 @@ fn bom_args_with_ref_range_delimiter<'a>(
     schematic: &'a str,
     options: &BomOptions<'a>,
     ref_range_delimiter: Option<&'a str>,
+    extra: &'a [String],
 ) -> Vec<&'a str> {
     let mut args = vec!["sch", "export", "bom", "--output", output];
     if let Some(fields) = options.fields {
@@ -1352,6 +1406,7 @@ fn bom_args_with_ref_range_delimiter<'a>(
         args.push("--ref-range-delimiter");
         args.push(delimiter);
     }
+    args.extend(extra.iter().map(String::as_str));
     args.push(schematic);
     args
 }
@@ -1368,7 +1423,19 @@ pub async fn export_bom(
     output: &Path,
     options: &BomOptions<'_>,
 ) -> Result<()> {
-    export_bom_with_options(cli, schematic, output, options, None).await
+    export_bom_with_options(cli, schematic, output, options, None, &[]).await
+}
+
+/// [`export_bom`] with further kicad-cli flags (presets, sorting, filtering,
+/// delimiters, variants) already validated by `cli_ext`.
+pub(crate) async fn export_bom_with_extra(
+    cli: &str,
+    schematic: &Path,
+    output: &Path,
+    options: &BomOptions<'_>,
+    extra: &[String],
+) -> Result<()> {
+    export_bom_with_options(cli, schematic, output, options, None, extra).await
 }
 
 /// Export a BOM while overriding KiCad's reference-range delimiter. This is
@@ -1381,7 +1448,7 @@ pub(crate) async fn export_bom_with_ref_range_delimiter(
     options: &BomOptions<'_>,
     delimiter: &str,
 ) -> Result<()> {
-    export_bom_with_options(cli, schematic, output, options, Some(delimiter)).await
+    export_bom_with_options(cli, schematic, output, options, Some(delimiter), &[]).await
 }
 
 async fn export_bom_with_options(
@@ -1390,6 +1457,7 @@ async fn export_bom_with_options(
     output: &Path,
     options: &BomOptions<'_>,
     ref_range_delimiter: Option<&str>,
+    extra: &[String],
 ) -> Result<()> {
     let staging = export_staging_dir(output)?;
     let staged = staging
@@ -1400,6 +1468,7 @@ async fn export_bom_with_options(
         schematic.to_str().unwrap_or(""),
         options,
         ref_range_delimiter,
+        extra,
     );
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     publish_verified_file(&staged, output, "BOM").await?;
@@ -1414,29 +1483,60 @@ pub async fn export_netlist(
     output: &Path,
     format: &str,
 ) -> Result<()> {
-    // Map friendly names to v10 format values
+    export_netlist_with_extra(cli, schematic, output, format, &[]).await
+}
+
+/// Map a caller's netlist format name onto kicad-cli's `--format` value.
+/// Unknown names pass through lower-cased so kicad-cli states the refusal.
+pub(crate) fn netlist_format(format: &str) -> String {
     let lower = format.to_lowercase();
-    let v10_format = match lower.as_str() {
+    match lower.as_str() {
         "kicad" | "kicadsexpr" | "sexp" => "kicadsexpr",
         "xml" | "kicadxml" => "kicadxml",
         "spice" => "spice",
+        "spicemodel" | "spice_model" => "spicemodel",
         "cadstar" => "cadstar",
         "orcad" | "orcadpcb2" => "orcadpcb2",
         "pads" => "pads",
         "allegro" => "allegro",
         _ => &lower,
-    };
-    let args = [
+    }
+    .to_string()
+}
+
+/// [`export_netlist`] with further kicad-cli flags (variants) already
+/// validated by `cli_ext`.
+pub(crate) async fn export_netlist_with_extra(
+    cli: &str,
+    schematic: &Path,
+    output: &Path,
+    format: &str,
+    extra: &[String],
+) -> Result<()> {
+    let v10_format = netlist_format(format);
+    // Staged like the other artifacts: kicad-cli can exit 0 without writing,
+    // and an older netlist already at `output` must not stand in for this run.
+    let staging = export_staging_dir(output)?;
+    let staged = staging.path().join(
+        output
+            .file_name()
+            .context("netlist output has no file name")?,
+    );
+    let mut args = vec![
         "sch",
         "export",
         "netlist",
         "--output",
-        output.to_str().unwrap(),
+        staged
+            .to_str()
+            .context("netlist output path is not UTF-8")?,
         "--format",
-        v10_format,
-        schematic.to_str().unwrap(),
+        v10_format.as_str(),
     ];
+    args.extend(extra.iter().map(String::as_str));
+    args.push(schematic.to_str().context("schematic path is not UTF-8")?);
     run_cli(cli, &args, LONG_TIMEOUT).await?;
+    publish_verified_file(&staged, output, "netlist").await?;
     Ok(())
 }
 
@@ -1444,12 +1544,18 @@ pub async fn export_netlist(
 
 /// Argument vector for Gerber export. KiCad's plural `gerbers` subcommand
 /// accepts the complete selection as one comma-separated `--layers` value.
-fn gerber_args<'a>(output_dir: &'a str, pcb: &'a str, layers_csv: &'a str) -> Vec<&'a str> {
+fn gerber_args<'a>(
+    output_dir: &'a str,
+    pcb: &'a str,
+    layers_csv: &'a str,
+    extra: &'a [String],
+) -> Vec<&'a str> {
     let mut args = vec!["pcb", "export", "gerbers", "--output", output_dir];
     if !layers_csv.is_empty() {
         args.push("--layers");
         args.push(layers_csv);
     }
+    args.extend(extra.iter().map(String::as_str));
     args.push(pcb);
     args
 }
@@ -1462,12 +1568,25 @@ pub async fn export_gerber(
     output_dir: &Path,
     layers: &[&str],
 ) -> Result<Vec<PathBuf>> {
+    export_gerber_with_extra(cli, pcb, output_dir, layers, &[]).await
+}
+
+/// [`export_gerber`] with further kicad-cli flags (plot settings, origin,
+/// precision, variants) already validated by `cli_ext`.
+pub(crate) async fn export_gerber_with_extra(
+    cli: &str,
+    pcb: &Path,
+    output_dir: &Path,
+    layers: &[&str],
+    extra: &[String],
+) -> Result<Vec<PathBuf>> {
     let staging = export_staging_dir(output_dir)?;
     let layers_csv = layers.join(",");
     let args = gerber_args(
         staging.path().to_str().unwrap_or(""),
         pcb.to_str().unwrap_or(""),
         &layers_csv,
+        extra,
     );
     run_cli(cli, &args, LONG_TIMEOUT).await?;
 
@@ -1583,6 +1702,7 @@ fn single_file_pcb_export_args(
     output: &str,
     layers: &[&str],
     black_and_white: bool,
+    extra: &[String],
     pcb: &str,
 ) -> Vec<String> {
     let mut args = vec![
@@ -1600,6 +1720,7 @@ fn single_file_pcb_export_args(
     if black_and_white {
         args.push("--black-and-white".to_string());
     }
+    args.extend(extra.iter().cloned());
     args.push(pcb.to_string());
     args
 }
@@ -1613,6 +1734,18 @@ pub async fn export_pdf(
     layers: &[&str],
     black_and_white: bool,
 ) -> Result<()> {
+    export_pdf_with_extra(cli, pcb, output, layers, black_and_white, &[]).await
+}
+
+/// [`export_pdf`] with further kicad-cli flags already validated by `cli_ext`.
+pub(crate) async fn export_pdf_with_extra(
+    cli: &str,
+    pcb: &Path,
+    output: &Path,
+    layers: &[&str],
+    black_and_white: bool,
+    extra: &[String],
+) -> Result<()> {
     let staging = export_staging_dir(output)?;
     let staged = staging.path().join(
         output
@@ -1624,6 +1757,7 @@ pub async fn export_pdf(
         staged.to_str().unwrap(),
         layers,
         black_and_white,
+        extra,
         pcb.to_str().unwrap(),
     );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1641,11 +1775,25 @@ pub async fn export_svg_pcb(
     layers: &[&str],
     black_and_white: bool,
 ) -> Result<()> {
+    export_svg_pcb_with_extra(cli, pcb, output, layers, black_and_white, &[]).await
+}
+
+/// [`export_svg_pcb`] with further kicad-cli flags already validated by
+/// `cli_ext`.
+pub(crate) async fn export_svg_pcb_with_extra(
+    cli: &str,
+    pcb: &Path,
+    output: &Path,
+    layers: &[&str],
+    black_and_white: bool,
+    extra: &[String],
+) -> Result<()> {
     let args = single_file_pcb_export_args(
         "svg",
         output.to_str().unwrap(),
         layers,
         black_and_white,
+        extra,
         pcb.to_str().unwrap(),
     );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1711,6 +1859,7 @@ fn position_args<'a>(
     units: &'a str,
     side: &'a str,
     exclude_dnp: bool,
+    extra: &'a [String],
 ) -> Vec<&'a str> {
     let mut args = vec![
         "pcb", "export", "pos", "--output", output, "--format", format, "--side", side,
@@ -1724,6 +1873,7 @@ fn position_args<'a>(
     if exclude_dnp {
         args.push("--exclude-dnp");
     }
+    args.extend(extra.iter().map(String::as_str));
     args.push(pcb);
     args
 }
@@ -1742,7 +1892,24 @@ pub async fn export_position_file(
     units: &str,
     side: &str,
 ) -> Result<()> {
-    export_position_file_with_options(cli, pcb, output, format, units, side, false).await
+    export_position_file_with_options(cli, pcb, output, format, units, side, false, &[]).await
+}
+
+/// [`export_position_file`] with a caller-selected DNP policy and further
+/// kicad-cli flags already validated by `cli_ext`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_position_file_with_extra(
+    cli: &str,
+    pcb: &Path,
+    output: &Path,
+    format: &str,
+    units: &str,
+    side: &str,
+    exclude_dnp: bool,
+    extra: &[String],
+) -> Result<()> {
+    export_position_file_with_options(cli, pcb, output, format, units, side, exclude_dnp, extra)
+        .await
 }
 
 /// Export a position file while asking KiCad to omit DNP footprints. Kept
@@ -1756,9 +1923,10 @@ pub(crate) async fn export_position_file_excluding_dnp(
     units: &str,
     side: &str,
 ) -> Result<()> {
-    export_position_file_with_options(cli, pcb, output, format, units, side, true).await
+    export_position_file_with_options(cli, pcb, output, format, units, side, true, &[]).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn export_position_file_with_options(
     cli: &str,
     pcb: &Path,
@@ -1767,6 +1935,7 @@ async fn export_position_file_with_options(
     units: &str,
     side: &str,
     exclude_dnp: bool,
+    extra: &[String],
 ) -> Result<()> {
     let staging = export_staging_dir(output)?;
     let staged = staging.path().join(
@@ -1781,6 +1950,7 @@ async fn export_position_file_with_options(
         units,
         side,
         exclude_dnp,
+        extra,
     );
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     publish_verified_file(&staged, output, "position file").await?;
@@ -1935,6 +2105,7 @@ mod schematic_export_option_tests {
         let options = SchematicSvgOptions {
             black_and_white: true,
             theme: Some("Solarized Dark"),
+            extra: &[],
         };
         let args = schematic_svg_args("/out", "/tmp/design.kicad_sch", &options);
 
@@ -1952,6 +2123,7 @@ mod schematic_export_option_tests {
         let options = SchematicPdfOptions {
             black_and_white: true,
             all_sheets: false,
+            extra: Vec::new(),
         };
         let args = schematic_pdf_args("/out/design.pdf", "/tmp/design.kicad_sch", &options);
 
@@ -2006,6 +2178,7 @@ mod pcb_plot_export_tests {
             "/out/board.svg",
             &["F.Cu", "F.Paste", "F.SilkS", "Edge.Cuts"],
             false,
+            &[],
             "/tmp/board.kicad_pcb",
         );
 
@@ -2024,6 +2197,7 @@ mod pcb_plot_export_tests {
             "/out/board.pdf",
             &[],
             false,
+            &[],
             "/tmp/board.kicad_pcb",
         );
 
@@ -2043,6 +2217,7 @@ mod pcb_plot_export_tests {
                 "/out/board.plot",
                 &["F.Cu"],
                 true,
+                &[],
                 "/tmp/board.kicad_pcb",
             );
             assert!(args.iter().any(|argument| argument == "--black-and-white"));
@@ -3105,6 +3280,7 @@ mod gerber_export_tests {
             "/out/gerbers",
             "/tmp/board.kicad_pcb",
             "F.Cu,In1.Cu,B.Cu,F.Mask,B.Mask,Edge.Cuts",
+            &[],
         );
         let layers = args
             .iter()
@@ -3116,7 +3292,7 @@ mod gerber_export_tests {
 
     #[test]
     fn empty_layer_selection_keeps_the_flag_absent() {
-        let args = gerber_args("/out", "/tmp/board.kicad_pcb", "");
+        let args = gerber_args("/out", "/tmp/board.kicad_pcb", "", &[]);
         assert!(!args.contains(&"--layers"));
     }
 }
@@ -3140,6 +3316,7 @@ mod position_export_tests {
             "mm",
             "back",
             false,
+            &[],
         );
         assert_eq!(flag(&args, "--format"), Some("csv"));
         assert_eq!(flag(&args, "--units"), Some("mm"));
@@ -3156,6 +3333,7 @@ mod position_export_tests {
             "mm",
             "front",
             false,
+            &[],
         );
         assert_eq!(flag(&args, "--format"), Some("gerber"));
         assert_eq!(flag(&args, "--side"), Some("front"));
@@ -3171,6 +3349,7 @@ mod position_export_tests {
             "mm",
             "both",
             true,
+            &[],
         );
         let included = position_args(
             "/out/positions.csv",
@@ -3179,6 +3358,7 @@ mod position_export_tests {
             "mm",
             "both",
             false,
+            &[],
         );
         assert!(excluded.contains(&"--exclude-dnp"));
         assert!(!included.contains(&"--exclude-dnp"));
@@ -3320,8 +3500,13 @@ mod bom_export_tests {
     #[test]
     fn an_empty_reference_range_delimiter_reaches_kicad_cli() {
         let options = BomOptions::default();
-        let args =
-            bom_args_with_ref_range_delimiter("/out/bom.csv", "/s.kicad_sch", &options, Some(""));
+        let args = bom_args_with_ref_range_delimiter(
+            "/out/bom.csv",
+            "/s.kicad_sch",
+            &options,
+            Some(""),
+            &[],
+        );
         let index = args
             .iter()
             .position(|arg| *arg == "--ref-range-delimiter")

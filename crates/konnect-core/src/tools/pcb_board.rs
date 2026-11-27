@@ -531,7 +531,15 @@ pub(crate) fn zone_schema() -> serde_json::Value {
                 "description": "How the pour attaches to pads on its net",
                 "enum": ["solid", "thermal", "none"],
                 "default": "thermal"
-            }
+            },
+            "additional_layers": { "type": "array", "items": { "type": "string" }, "description": "Further copper layers to pour the same outline on, e.g. ['B.Cu'] for a two-sided ground pour. Live KiCad only." },
+            "thermal_gap": { "type": "number", "exclusiveMinimum": 0, "description": "Thermal relief gap in mm (KiCad default 0.5). Live KiCad only." },
+            "thermal_spoke_width": { "type": "number", "exclusiveMinimum": 0, "description": "Thermal relief spoke width in mm (KiCad default 0.5). Live KiCad only." },
+            "island_removal": { "type": "string", "enum": ["always", "never", "below_area"], "description": "What to do with copper islands not connected to the net: remove them all (default), keep them all, or remove those below island_min_area. Live KiCad only." },
+            "island_min_area": { "type": "number", "exclusiveMinimum": 0, "description": "With island_removal 'below_area': the threshold in mm²." },
+            "hatch_width": { "type": "number", "exclusiveMinimum": 0, "description": "Fill with a cross-hatch instead of solid copper: hatch line width in mm. Needs hatch_gap. Live KiCad only." },
+            "hatch_gap": { "type": "number", "exclusiveMinimum": 0, "description": "Gap between hatch lines in mm. Needs hatch_width." },
+            "hatch_orientation": { "type": "number", "description": "Hatch angle in degrees (default 0)." }
         },
         "required": ["board", "net_name", "layer", "points"]
     })
@@ -1239,6 +1247,45 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_add_mounting_hole(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
+        tool!(
+            "add_board_graphic",
+            "Draw graphic shapes on any board layer of the live board in one KiCad undo step: \
+             lines, rectangles, circles, arcs and polygons. On Edge.Cuts this draws the board \
+             outline, including non-rectangular outlines, cutouts and slots (the segments must \
+             join end to end into closed loops — run DRC to check); on silkscreen, fabrication \
+             or user layers it draws artwork and mechanical notes. Every shape is validated \
+             before anything is sent. Returns the UUID of each shape as KiCad reported it back; \
+             `delete_graphics` removes them.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb file open in KiCad" },
+                    "layer": { "type": "string", "description": "Layer for every shape in this call, e.g. 'Edge.Cuts', 'F.SilkS', 'Dwgs.User'" },
+                    "width": { "type": "number", "exclusiveMinimum": 0, "description": "Line width in mm. Default 0.05 on Edge.Cuts, 0.1 elsewhere." },
+                    "shapes": {
+                        "type": "array", "minItems": 1,
+                        "description": "Shapes to draw. line / rectangle: x1,y1,x2,y2. circle: cx,cy,radius. arc: x1,y1 (start), mid_x,mid_y (a point on the arc), x2,y2 (end). polygon: points [{x,y}…]. All in mm.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string", "enum": ["line", "rectangle", "circle", "arc", "polygon"] },
+                                "x1": { "type": "number" }, "y1": { "type": "number" },
+                                "x2": { "type": "number" }, "y2": { "type": "number" },
+                                "mid_x": { "type": "number" }, "mid_y": { "type": "number" },
+                                "cx": { "type": "number" }, "cy": { "type": "number" },
+                                "radius": { "type": "number", "exclusiveMinimum": 0 },
+                                "points": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] } },
+                                "filled": { "type": "boolean", "default": false, "description": "Fill a rectangle, circle or polygon" }
+                            },
+                            "required": ["type"]
+                        }
+                    }
+                },
+                "required": ["board", "layer", "shapes"]
+            }),
+            |args, ctx| async move { handle_add_board_graphic(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "add_board_text",
             "Add a silkscreen or fabrication text string to the board.",
@@ -2568,6 +2615,13 @@ pub(crate) async fn add_zone_impl(
         return Ok(CallToolResult::error("Zone requires at least 3 points"));
     }
 
+    let extras = match zone_extras(args, &layer) {
+        Ok(extras) => extras,
+        Err(error) => return Ok(error),
+    };
+    let has_extras = extras != builders::ZoneExtras::default();
+    let extra_layers = extras.additional_layers.clone();
+
     let describe = || {
         json!({
             "net": net_name,
@@ -2593,6 +2647,7 @@ pub(crate) async fn add_zone_impl(
             name: &name_ipc,
             priority,
             connection: connection.as_ipc(),
+            extras,
         })
     })
     .await?;
@@ -2602,6 +2657,9 @@ pub(crate) async fn add_zone_impl(
         BoardWrite::Ipc(zone_id) => {
             let mut body = describe();
             body["source"] = json!("ipc");
+            if !extra_layers.is_empty() {
+                body["additional_layers"] = json!(extra_layers);
+            }
             body["zone_id"] = match zone_id {
                 Some(id) => json!(id),
                 None => serde_json::Value::Null,
@@ -2610,6 +2668,15 @@ pub(crate) async fn add_zone_impl(
         }
         BoardWrite::File(reason) => reason,
     };
+    // The file writer knows the plain single-layer solid pour only. Writing
+    // that while reporting success would silently drop what was asked for.
+    if has_extras {
+        return Ok(CallToolResult::error(
+            "additional_layers, thermal, island and hatch settings need the board open in a \
+             running KiCad; no live KiCad answered, and the file fallback cannot write them. \
+             The board file was not modified.",
+        ));
+    }
 
     let content = std::fs::read_to_string(&board_path)?;
     let tree = konnect_sexp::parse_sexp(&content)?;
@@ -2635,6 +2702,284 @@ pub(crate) async fn add_zone_impl(
     body["fallback_reason"] = fallback_reason.evidence();
     body["warning"] = json!(fallback_reason.warning());
     Ok(CallToolResult::json(&body))
+}
+
+/// The optional pour settings of `add_zone`, each refused when malformed.
+fn zone_extras(
+    args: &serde_json::Value,
+    primary_layer: &str,
+) -> Result<builders::ZoneExtras, CallToolResult> {
+    use crate::tools::invalid_arg;
+    let positive = |field: &str| -> Result<Option<f64>, CallToolResult> {
+        match args.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .filter(|number| number.is_finite() && *number > 0.0)
+                .map(Some)
+                .ok_or_else(|| invalid_arg(field, "expected a positive number")),
+        }
+    };
+    let mut extras = builders::ZoneExtras::default();
+    match args.get("additional_layers") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(invalid_arg(
+                        "additional_layers",
+                        "every entry must be a layer name string",
+                    ));
+                };
+                if !name.ends_with(".Cu") || builders::try_layer_from_name(name).is_err() {
+                    return Err(invalid_arg(
+                        "additional_layers",
+                        &format!("'{name}' is not a copper layer"),
+                    ));
+                }
+                if name == primary_layer || extras.additional_layers.iter().any(|l| l == name) {
+                    return Err(invalid_arg(
+                        "additional_layers",
+                        &format!("'{name}' is already one of the zone's layers"),
+                    ));
+                }
+                extras.additional_layers.push(name.to_string());
+            }
+        }
+        Some(_) => {
+            return Err(invalid_arg(
+                "additional_layers",
+                "expected an array of copper layer names",
+            ))
+        }
+    }
+    extras.thermal_gap_mm = positive("thermal_gap")?;
+    extras.thermal_spoke_width_mm = positive("thermal_spoke_width")?;
+    let min_area = positive("island_min_area")?;
+    extras.island = match args.get("island_removal") {
+        None | Some(serde_json::Value::Null) => {
+            if min_area.is_some() {
+                return Err(invalid_arg(
+                    "island_min_area",
+                    "requires island_removal: 'below_area'",
+                ));
+            }
+            None
+        }
+        Some(serde_json::Value::String(mode)) => match (mode.as_str(), min_area) {
+            ("always", None) => Some(builders::IslandRemoval::Always),
+            ("never", None) => Some(builders::IslandRemoval::Never),
+            ("below_area", Some(area)) => Some(builders::IslandRemoval::BelowArea(area)),
+            ("below_area", None) => {
+                return Err(invalid_arg(
+                    "island_min_area",
+                    "is required with island_removal: 'below_area'",
+                ))
+            }
+            ("always" | "never", Some(_)) => {
+                return Err(invalid_arg(
+                    "island_min_area",
+                    "requires island_removal: 'below_area'",
+                ))
+            }
+            _ => {
+                return Err(invalid_arg(
+                    "island_removal",
+                    "expected 'always', 'never' or 'below_area'",
+                ))
+            }
+        },
+        Some(_) => return Err(invalid_arg("island_removal", "expected a string")),
+    };
+    let orientation = match args.get("hatch_orientation") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| invalid_arg("hatch_orientation", "expected a number of degrees"))?,
+        ),
+    };
+    extras.hatch = match (positive("hatch_width")?, positive("hatch_gap")?) {
+        (Some(width_mm), Some(gap_mm)) => Some(builders::HatchFill {
+            width_mm,
+            gap_mm,
+            orientation_deg: orientation.unwrap_or(0.0),
+        }),
+        (None, None) => {
+            if orientation.is_some() {
+                return Err(invalid_arg(
+                    "hatch_orientation",
+                    "requires hatch_width and hatch_gap",
+                ));
+            }
+            None
+        }
+        _ => {
+            return Err(invalid_arg(
+                "hatch_width",
+                "a hatched fill needs both hatch_width and hatch_gap",
+            ))
+        }
+    };
+    Ok(extras)
+}
+
+/// One graphic shape from an `add_board_graphic` request.
+fn board_shape_arg(
+    shape: &serde_json::Value,
+    index: usize,
+    layer: &str,
+    width: f64,
+) -> Result<konnect_ipc::gen::kiapi::board::types::BoardGraphicShape, CallToolResult> {
+    use crate::tools::invalid_arg;
+    let at = |field: &str| format!("shapes[{index}].{field}");
+    let number = |field: &str| -> Result<f64, CallToolResult> {
+        shape
+            .get(field)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| invalid_arg(&at(field), "expected a finite number"))
+    };
+    let filled = match shape.get("filled") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(filled)) => *filled,
+        Some(_) => return Err(invalid_arg(&at("filled"), "expected true or false")),
+    };
+    let kind = shape
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid_arg(&at("type"), "expected a shape type"))?;
+    if filled && matches!(kind, "line" | "arc") {
+        return Err(invalid_arg(
+            &at("filled"),
+            "a line or an arc cannot be filled",
+        ));
+    }
+    Ok(match kind {
+        "line" => {
+            let (x1, y1, x2, y2) = (number("x1")?, number("y1")?, number("x2")?, number("y2")?);
+            if (x1 - x2).abs() < 1e-9 && (y1 - y2).abs() < 1e-9 {
+                return Err(invalid_arg(&at("x2"), "a line needs two different points"));
+            }
+            builders::board_segment(layer, width, x1, y1, x2, y2)
+        }
+        "rectangle" => {
+            let (x1, y1, x2, y2) = (number("x1")?, number("y1")?, number("x2")?, number("y2")?);
+            if (x1 - x2).abs() < 1e-9 || (y1 - y2).abs() < 1e-9 {
+                return Err(invalid_arg(
+                    &at("x2"),
+                    "a rectangle needs two opposite corners",
+                ));
+            }
+            builders::board_rectangle(layer, width, x1, y1, x2, y2, filled)
+        }
+        "circle" => {
+            let radius = number("radius")?;
+            if radius <= 0.0 {
+                return Err(invalid_arg(&at("radius"), "expected a positive radius"));
+            }
+            builders::board_circle(layer, width, number("cx")?, number("cy")?, radius, filled)
+        }
+        "arc" => {
+            let (x1, y1, x2, y2) = (number("x1")?, number("y1")?, number("x2")?, number("y2")?);
+            let (mid_x, mid_y) = (number("mid_x")?, number("mid_y")?);
+            let cross = (mid_x - x1) * (y2 - y1) - (mid_y - y1) * (x2 - x1);
+            if cross.abs() < 1e-9 {
+                return Err(invalid_arg(
+                    &at("mid_x"),
+                    "start, mid and end lie on one line, which is not an arc",
+                ));
+            }
+            builders::board_arc(layer, width, x1, y1, mid_x, mid_y, x2, y2)
+        }
+        "polygon" => {
+            let points = super::pcb_zones::points_arg(shape, "points")
+                .map_err(|_| invalid_arg(&at("points"), "expected an array of {x, y} points"))?;
+            if points.len() < 3 {
+                return Err(invalid_arg(
+                    &at("points"),
+                    "a polygon needs at least 3 points",
+                ));
+            }
+            builders::board_polygon(layer, width, filled, &[points])
+        }
+        other => {
+            return Err(invalid_arg(
+                &at("type"),
+                &format!("'{other}' is not one of line, rectangle, circle, arc, polygon"),
+            ))
+        }
+    })
+}
+
+async fn handle_add_board_graphic(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    use crate::tools::invalid_arg;
+    let board_path = get_path(args, "board")?;
+    let layer = match require_str(args, "layer") {
+        Ok(layer) => layer.to_string(),
+        Err(error) => return Ok(error),
+    };
+    if builders::try_layer_from_name(&layer).is_err() {
+        return Ok(invalid_arg(
+            "layer",
+            &format!(
+                "'{layer}' is not a KiCad board layer (e.g. Edge.Cuts, F.SilkS, Dwgs.User, F.Cu)"
+            ),
+        ));
+    }
+    // Board outlines are conventionally 0.05 mm; other artwork 0.1 mm.
+    let default_width = if layer == "Edge.Cuts" { 0.05 } else { 0.1 };
+    let width = match args.get("width") {
+        None | Some(serde_json::Value::Null) => default_width,
+        Some(value) => match value.as_f64().filter(|w| w.is_finite() && *w > 0.0) {
+            Some(width) => width,
+            None => return Ok(invalid_arg("width", "expected a positive number of mm")),
+        },
+    };
+    let Some(requested) = args.get("shapes").and_then(serde_json::Value::as_array) else {
+        return Ok(invalid_arg("shapes", "expected an array of shapes"));
+    };
+    if requested.is_empty() {
+        return Ok(invalid_arg("shapes", "give at least one shape"));
+    }
+    // Every shape is validated before anything is sent: one bad entry
+    // refuses the whole call rather than drawing half an outline.
+    let mut shapes = Vec::with_capacity(requested.len());
+    for (index, shape) in requested.iter().enumerate() {
+        match board_shape_arg(shape, index, &layer, width) {
+            Ok(shape) => shapes.push(shape),
+            Err(error) => return Ok(error),
+        }
+    }
+    let expected = shapes.len();
+    let created = match super::pcb_zones::on_live_board(ctx, &board_path, move |c, document| {
+        c.add_board_graphics_in(document, &shapes)
+    })
+    .await?
+    {
+        Ok(created) => created,
+        Err(refusal) => return Ok(refusal),
+    };
+    if created.len() != expected {
+        return Ok(super::pcb_zones::not_confirmed(
+            &board_path,
+            "add_board_graphic",
+        ));
+    }
+    Ok(CallToolResult::json(&json!({
+        "source": "ipc",
+        "layer": layer,
+        "width": width,
+        "count": created.len(),
+        "graphics": created
+            .iter()
+            .map(|graphic| json!({ "uuid": graphic.uuid, "layer": graphic.layer, "shape": graphic.shape }))
+            .collect::<Vec<_>>()
+    })))
 }
 
 async fn handle_add_zone(

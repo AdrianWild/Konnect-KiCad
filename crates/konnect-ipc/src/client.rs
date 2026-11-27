@@ -131,6 +131,316 @@ fn pad_geometry(pad: &kiapi::board::types::Pad) -> PadGeometry {
 }
 
 /// Map a BoardLayer enum integer back to a KiCAD layer name string.
+/// Decode the straight tracks among `items`, optionally filtered.
+fn tracks_from_items(
+    items: &[prost_types::Any],
+    net_filter: Option<&str>,
+    layer_filter: Option<&str>,
+) -> Vec<IpcTrack> {
+    let mut tracks = Vec::new();
+    for item in items {
+        // KOT_PCB_TRACE is a family selector. KiCad may return vias or
+        // other routing members beside straight Track messages, and
+        // protobuf decoding is permissive enough to accept compatible
+        // bytes under the wrong declared type. Type-check before decode.
+        if !crate::builders::any_is(item, "kiapi.board.types.Track") {
+            continue;
+        }
+        if let Ok(track) = kiapi::board::types::Track::decode(item.value.as_slice()) {
+            let net_name = track.net.as_ref().map(|n| n.name.as_str()).unwrap_or("");
+            let layer_name = layer_enum_to_name(track.layer);
+
+            // Apply net filter
+            if let Some(nf) = net_filter {
+                if net_name != nf {
+                    continue;
+                }
+            }
+            // Apply layer filter
+            if let Some(lf) = layer_filter {
+                if layer_name != lf {
+                    continue;
+                }
+            }
+
+            let start = track.start.as_ref();
+            let end = track.end.as_ref();
+            let uuid = track
+                .id
+                .as_ref()
+                .map(|id| id.value.clone())
+                .unwrap_or_default();
+            tracks.push(IpcTrack {
+                uuid,
+                net_name: net_name.to_string(),
+                layer: layer_name.to_string(),
+                width: track
+                    .width
+                    .as_ref()
+                    .map(|w| crate::builders::nm_to_mm(w.value_nm))
+                    .unwrap_or(0.25),
+                start: IpcVector2 {
+                    x: start
+                        .map(|p| crate::builders::nm_to_mm(p.x_nm))
+                        .unwrap_or(0.0),
+                    y: start
+                        .map(|p| crate::builders::nm_to_mm(p.y_nm))
+                        .unwrap_or(0.0),
+                },
+                end: IpcVector2 {
+                    x: end
+                        .map(|p| crate::builders::nm_to_mm(p.x_nm))
+                        .unwrap_or(0.0),
+                    y: end
+                        .map(|p| crate::builders::nm_to_mm(p.y_nm))
+                        .unwrap_or(0.0),
+                },
+            });
+        }
+    }
+    tracks
+}
+
+/// Decode the arc tracks among `items`, optionally filtered.
+fn arcs_from_items(
+    items: &[prost_types::Any],
+    net_filter: Option<&str>,
+    layer_filter: Option<&str>,
+) -> Vec<IpcTrackArc> {
+    let point = |p: Option<&kiapi::common::types::Vector2>| IpcVector2 {
+        x: p.map(|p| crate::builders::nm_to_mm(p.x_nm)).unwrap_or(0.0),
+        y: p.map(|p| crate::builders::nm_to_mm(p.y_nm)).unwrap_or(0.0),
+    };
+    let mut arcs = Vec::new();
+    for item in items {
+        if !crate::builders::any_is(item, "kiapi.board.types.Arc") {
+            continue;
+        }
+        let Ok(arc) = kiapi::board::types::Arc::decode(item.value.as_slice()) else {
+            continue;
+        };
+        let net_name = arc.net.as_ref().map(|n| n.name.as_str()).unwrap_or("");
+        let layer_name = layer_enum_to_name(arc.layer);
+        if net_filter.is_some_and(|wanted| wanted != net_name)
+            || layer_filter.is_some_and(|wanted| wanted != layer_name)
+        {
+            continue;
+        }
+        arcs.push(IpcTrackArc {
+            uuid: arc
+                .id
+                .as_ref()
+                .map(|id| id.value.clone())
+                .unwrap_or_default(),
+            net_name: net_name.to_string(),
+            layer: layer_name.to_string(),
+            width: arc
+                .width
+                .as_ref()
+                .map(|w| crate::builders::nm_to_mm(w.value_nm))
+                .unwrap_or(0.0),
+            start: point(arc.start.as_ref()),
+            mid: point(arc.mid.as_ref()),
+            end: point(arc.end.as_ref()),
+        });
+    }
+    arcs
+}
+
+/// Decode the vias among `items`, optionally filtered by net.
+fn vias_from_items(items: &[prost_types::Any], net_filter: Option<&str>) -> Vec<IpcVia> {
+    use kiapi::board::types::ViaType;
+    let mut vias = Vec::new();
+    for item in items {
+        // Type-check before decode, as for tracks: protobuf decoding is
+        // permissive enough to accept compatible bytes of another type.
+        if !crate::builders::any_is(item, "kiapi.board.types.Via") {
+            continue;
+        }
+        let Ok(via) = kiapi::board::types::Via::decode(item.value.as_slice()) else {
+            continue;
+        };
+        let net_name = via.net.as_ref().map(|n| n.name.as_str()).unwrap_or("");
+        if net_filter.is_some_and(|wanted| wanted != net_name) {
+            continue;
+        }
+        let stack = via.pad_stack.as_ref();
+        let drill = stack.and_then(|stack| stack.drill.as_ref());
+        let diameter_of = |size: Option<&kiapi::common::types::Vector2>| {
+            size.map(|size| crate::builders::nm_to_mm(size.x_nm))
+                .filter(|mm| *mm > 0.0)
+        };
+        let via_type = match ViaType::try_from(via.r#type) {
+            Ok(ViaType::VtThrough) => "through",
+            Ok(ViaType::VtBlindBuried) => "blind_buried",
+            Ok(ViaType::VtMicro) => "micro",
+            Ok(ViaType::VtBlind) => "blind",
+            Ok(ViaType::VtBuried) => "buried",
+            _ => "unknown",
+        };
+        vias.push(IpcVia {
+            uuid: via
+                .id
+                .as_ref()
+                .map(|id| id.value.clone())
+                .unwrap_or_default(),
+            net_name: net_name.to_string(),
+            position: IpcVector2 {
+                x: via
+                    .position
+                    .as_ref()
+                    .map(|p| crate::builders::nm_to_mm(p.x_nm))
+                    .unwrap_or(0.0),
+                y: via
+                    .position
+                    .as_ref()
+                    .map(|p| crate::builders::nm_to_mm(p.y_nm))
+                    .unwrap_or(0.0),
+            },
+            drill: diameter_of(drill.and_then(|drill| drill.diameter.as_ref())),
+            diameter: diameter_of(
+                stack
+                    .and_then(|stack| stack.copper_layers.first())
+                    .and_then(|layer| layer.size.as_ref()),
+            ),
+            via_type: via_type.to_string(),
+            start_layer: drill
+                .map(|drill| layer_enum_to_name(drill.start_layer))
+                .unwrap_or("Unknown")
+                .to_string(),
+            end_layer: drill
+                .map(|drill| layer_enum_to_name(drill.end_layer))
+                .unwrap_or("Unknown")
+                .to_string(),
+            locked: via.locked == kiapi::common::types::LockedState::LsLocked as i32,
+        });
+    }
+    vias
+}
+
+/// Decode the zones among `items`.
+fn zones_from_items(items: &[prost_types::Any]) -> Vec<IpcZone> {
+    use kiapi::board::types::{zone::Settings, ZoneType};
+    use kiapi::common::types::poly_line_node::Geometry;
+    let mut zones = Vec::new();
+    for item in items {
+        if !crate::builders::any_is(item, "kiapi.board.types.Zone") {
+            continue;
+        }
+        let Ok(zone) = kiapi::board::types::Zone::decode(item.value.as_slice()) else {
+            continue;
+        };
+        let zone_type = match ZoneType::try_from(zone.r#type) {
+            Ok(ZoneType::ZtCopper) => "copper",
+            Ok(ZoneType::ZtRuleArea) => "rule_area",
+            Ok(ZoneType::ZtTeardrop) => "teardrop",
+            Ok(ZoneType::ZtGraphical) => "graphical",
+            _ => "unknown",
+        };
+        let polygons = zone
+            .outline
+            .as_ref()
+            .map(|set| set.polygons.as_slice())
+            .unwrap_or(&[]);
+        let outline = polygons
+            .first()
+            .and_then(|polygon| polygon.outline.as_ref())
+            .map(|line| {
+                line.nodes
+                    .iter()
+                    .filter_map(|node| match node.geometry.as_ref()? {
+                        Geometry::Point(point) => Some(point),
+                        Geometry::Arc(arc) => arc.end.as_ref(),
+                    })
+                    .map(|point| IpcVector2 {
+                        x: crate::builders::nm_to_mm(point.x_nm),
+                        y: crate::builders::nm_to_mm(point.y_nm),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let (net_name, clearance, min_thickness, keepout) = match zone.settings.as_ref() {
+            Some(Settings::CopperSettings(copper)) => (
+                copper
+                    .net
+                    .as_ref()
+                    .map(|net| net.name.clone())
+                    .unwrap_or_default(),
+                copper
+                    .clearance
+                    .as_ref()
+                    .map(|d| crate::builders::nm_to_mm(d.value_nm)),
+                copper
+                    .min_thickness
+                    .as_ref()
+                    .map(|d| crate::builders::nm_to_mm(d.value_nm)),
+                None,
+            ),
+            Some(Settings::RuleAreaSettings(rule)) => (
+                String::new(),
+                None,
+                None,
+                Some(IpcKeepout {
+                    copper: rule.keepout_copper,
+                    vias: rule.keepout_vias,
+                    tracks: rule.keepout_tracks,
+                    pads: rule.keepout_pads,
+                    footprints: rule.keepout_footprints,
+                }),
+            ),
+            None => (String::new(), None, None, None),
+        };
+        zones.push(IpcZone {
+            uuid: zone
+                .id
+                .as_ref()
+                .map(|id| id.value.clone())
+                .unwrap_or_default(),
+            zone_type: zone_type.to_string(),
+            name: zone.name.clone(),
+            net_name,
+            layers: zone
+                .layers
+                .iter()
+                .map(|layer| layer_enum_to_name(*layer).to_string())
+                .collect(),
+            priority: zone.priority,
+            filled: zone.filled,
+            locked: zone.locked == kiapi::common::types::LockedState::LsLocked as i32,
+            outline,
+            outline_count: polygons.len(),
+            clearance,
+            min_thickness,
+            keepout,
+        });
+    }
+    zones
+}
+
+fn footprint_flags(footprint: &kiapi::board::types::FootprintInstance) -> IpcFootprintFlags {
+    let attributes = footprint.attributes.as_ref();
+    IpcFootprintFlags {
+        reference: footprint_reference(footprint).to_string(),
+        uuid: footprint
+            .id
+            .as_ref()
+            .map(|id| id.value.clone())
+            .unwrap_or_default(),
+        do_not_populate: attributes.is_some_and(|a| a.do_not_populate),
+        exclude_from_bom: attributes.is_some_and(|a| a.exclude_from_bill_of_materials),
+        exclude_from_position_files: attributes.is_some_and(|a| a.exclude_from_position_files),
+        locked: footprint.locked == kiapi::common::types::LockedState::LsLocked as i32,
+    }
+}
+
+fn board_origin_type(drill: bool) -> kiapi::board::commands::BoardOriginType {
+    if drill {
+        kiapi::board::commands::BoardOriginType::BotDrill
+    } else {
+        kiapi::board::commands::BoardOriginType::BotGrid
+    }
+}
+
 fn layer_enum_to_name(layer: i32) -> &'static str {
     kiapi::board::types::BoardLayer::try_from(layer)
         .ok()
@@ -587,7 +897,27 @@ impl UnreachableReason {
     /// closes gives `Closed`, and one that never negotiates gives `TimedOut`
     /// after 10 s. NNG's POSIX dialer maps `ENOENT` to `ECONNREFUSED` and
     /// `EACCES` to `EPERM`, so Unix sockets land on the same variants.
+    ///
+    /// A listener that accepts and closes can also surface as a raw system
+    /// error rather than one of NNG's own: on macOS the dialer's first write
+    /// loses the race with the close and fails with `ENOTCONN` ("Socket is not
+    /// connected"), which NNG passes through as `SystemErr`. That is the same
+    /// event — the peer hung up during the handshake — so it gets the same
+    /// reason. It was previously reported as a generic transport error about
+    /// one run in ten.
     pub fn from_dial_error(error: nng::Error) -> Self {
+        if let nng::Error::SystemErr(code) = error {
+            use std::io::ErrorKind;
+            return match std::io::Error::from_raw_os_error(code as i32).kind() {
+                ErrorKind::NotConnected
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted => Self::HandshakeFailed,
+                ErrorKind::ConnectionRefused | ErrorKind::NotFound => Self::NoListener,
+                ErrorKind::PermissionDenied => Self::AccessDenied,
+                _ => Self::TransportError,
+            };
+        }
         match error {
             nng::Error::ConnectionRefused | nng::Error::EntryNotFound => Self::NoListener,
             nng::Error::PermissionDenied => Self::AccessDenied,
@@ -2795,6 +3125,144 @@ impl KiCadIpcClient {
         })
     }
 
+    /// The complete title block of one open document: the four named entries
+    /// and comment lines 1-9 (index 0 is comment 1).
+    pub fn get_title_block_full_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<kiapi::common::types::TitleBlockInfo> {
+        let cmd = kiapi::common::commands::GetTitleBlockInfo {
+            document: Some(document),
+        };
+        let response = self.send_command(&cmd, "kiapi.common.commands.GetTitleBlockInfo")?;
+        unpack_required(response, "GetTitleBlockInfo")
+    }
+
+    /// Replace the title block of one open document and return it as read
+    /// back afterwards.
+    pub fn set_title_block_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        title_block: kiapi::common::types::TitleBlockInfo,
+    ) -> Result<kiapi::common::types::TitleBlockInfo> {
+        let cmd = kiapi::common::commands::SetTitleBlockInfo {
+            document: Some(document.clone()),
+            title_block: Some(title_block),
+        };
+        self.send_command(&cmd, "kiapi.common.commands.SetTitleBlockInfo")?;
+        self.get_title_block_full_in(document)
+    }
+
+    /// The project text variables KiCad holds for one open document.
+    pub fn get_text_variables_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let cmd = kiapi::common::commands::GetTextVariables {
+            document: Some(document),
+        };
+        let response = self.send_command(&cmd, "kiapi.common.commands.GetTextVariables")?;
+        let variables: kiapi::common::project::TextVariables =
+            unpack_required(response, "GetTextVariables")?;
+        Ok(variables.variables.into_iter().collect())
+    }
+
+    /// Merge `variables` into the project's text variables, or replace the
+    /// whole set, and return the variables as read back afterwards.
+    pub fn set_text_variables_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        variables: std::collections::BTreeMap<String, String>,
+        replace_all: bool,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let cmd = kiapi::common::commands::SetTextVariables {
+            document: Some(document.clone()),
+            variables: Some(kiapi::common::project::TextVariables {
+                variables: variables.into_iter().collect(),
+            }),
+            merge_mode: if replace_all {
+                kiapi::common::types::MapMergeMode::MmmReplace
+            } else {
+                kiapi::common::types::MapMergeMode::MmmMerge
+            } as i32,
+        };
+        self.send_command(&cmd, "kiapi.common.commands.SetTextVariables")?;
+        self.get_text_variables_in(document)
+    }
+
+    /// The board's grid origin or drill/place-file origin, in mm.
+    pub fn get_board_origin_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        drill: bool,
+    ) -> Result<(f64, f64)> {
+        let cmd = kiapi::board::commands::GetBoardOrigin {
+            board: Some(document),
+            r#type: board_origin_type(drill) as i32,
+        };
+        let response = self.send_command(&cmd, "kiapi.board.commands.GetBoardOrigin")?;
+        let origin: kiapi::common::types::Vector2 = unpack_required(response, "GetBoardOrigin")?;
+        Ok((
+            crate::builders::nm_to_mm(origin.x_nm),
+            crate::builders::nm_to_mm(origin.y_nm),
+        ))
+    }
+
+    /// Move the board's grid origin or drill/place-file origin and return it
+    /// as read back afterwards.
+    pub fn set_board_origin_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        drill: bool,
+        x_mm: f64,
+        y_mm: f64,
+    ) -> Result<(f64, f64)> {
+        let cmd = kiapi::board::commands::SetBoardOrigin {
+            board: Some(document.clone()),
+            r#type: board_origin_type(drill) as i32,
+            origin: Some(crate::builders::vec2(x_mm, y_mm)),
+        };
+        self.send_command(&cmd, "kiapi.board.commands.SetBoardOrigin")?;
+        self.get_board_origin_in(document, drill)
+    }
+
+    /// Put a marker in KiCad's DRC panel at a board position, optionally
+    /// naming the items it concerns. Returns the marker's id when KiCad
+    /// reports one. Since KiCad 10.
+    pub fn inject_drc_marker_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        error: bool,
+        message: &str,
+        x_mm: f64,
+        y_mm: f64,
+        item_ids: &[String],
+    ) -> Result<Option<String>> {
+        let cmd = kiapi::board::commands::InjectDrcError {
+            board: Some(document),
+            severity: if error {
+                kiapi::board::commands::DrcSeverity::DrsError
+            } else {
+                kiapi::board::commands::DrcSeverity::DrsWarning
+            } as i32,
+            message: message.to_string(),
+            position: Some(crate::builders::vec2(x_mm, y_mm)),
+            items: item_ids
+                .iter()
+                .map(|id| kiapi::common::types::Kiid { value: id.clone() })
+                .collect(),
+        };
+        let response = self.send_command(&cmd, "kiapi.board.commands.InjectDrcError")?;
+        let Some(any) = response else {
+            return Ok(None);
+        };
+        let reply: kiapi::board::commands::InjectDrcErrorResponse = unpack_any(&any)?;
+        Ok(reply
+            .marker
+            .map(|marker| marker.value)
+            .filter(|id| !id.is_empty()))
+    }
+
     /// Find a footprint's KIID by reference.
     fn find_footprint_kiid(&self, reference: &str) -> Result<String> {
         let items = self.get_items(kiapi::common::types::KiCadObjectType::KotPcbFootprint)?;
@@ -3003,68 +3471,494 @@ impl KiCadIpcClient {
     ) -> Result<Vec<IpcTrack>> {
         let items =
             self.get_items_in(document, kiapi::common::types::KiCadObjectType::KotPcbTrace)?;
-        let mut tracks = Vec::new();
-        for item in &items {
-            // KOT_PCB_TRACE is a family selector. KiCad may return vias or
-            // other routing members beside straight Track messages, and
-            // protobuf decoding is permissive enough to accept compatible
-            // bytes under the wrong declared type. Type-check before decode.
-            if !crate::builders::any_is(item, "kiapi.board.types.Track") {
-                continue;
-            }
-            if let Ok(track) = kiapi::board::types::Track::decode(item.value.as_slice()) {
-                let net_name = track.net.as_ref().map(|n| n.name.as_str()).unwrap_or("");
-                let layer_name = layer_enum_to_name(track.layer);
+        Ok(tracks_from_items(&items, net_filter, layer_filter))
+    }
 
-                // Apply net filter
-                if let Some(nf) = net_filter {
-                    if net_name != nf {
-                        continue;
-                    }
-                }
-                // Apply layer filter
-                if let Some(lf) = layer_filter {
-                    if layer_name != lf {
-                        continue;
-                    }
-                }
+    /// Curved track segments on one exact open document, optionally filtered
+    /// by net and/or layer.
+    pub fn get_track_arcs_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        net_filter: Option<&str>,
+        layer_filter: Option<&str>,
+    ) -> Result<Vec<IpcTrackArc>> {
+        let items =
+            self.get_items_in(document, kiapi::common::types::KiCadObjectType::KotPcbArc)?;
+        Ok(arcs_from_items(&items, net_filter, layer_filter))
+    }
 
-                let start = track.start.as_ref();
-                let end = track.end.as_ref();
-                let uuid = track
-                    .id
-                    .as_ref()
-                    .map(|id| id.value.clone())
-                    .unwrap_or_default();
-                tracks.push(IpcTrack {
-                    uuid,
-                    net_name: net_name.to_string(),
-                    layer: layer_name.to_string(),
-                    width: track
-                        .width
-                        .as_ref()
-                        .map(|w| crate::builders::nm_to_mm(w.value_nm))
-                        .unwrap_or(0.25),
-                    start: IpcVector2 {
-                        x: start
-                            .map(|p| crate::builders::nm_to_mm(p.x_nm))
-                            .unwrap_or(0.0),
-                        y: start
-                            .map(|p| crate::builders::nm_to_mm(p.y_nm))
-                            .unwrap_or(0.0),
-                    },
-                    end: IpcVector2 {
-                        x: end
-                            .map(|p| crate::builders::nm_to_mm(p.x_nm))
-                            .unwrap_or(0.0),
-                        y: end
-                            .map(|p| crate::builders::nm_to_mm(p.y_nm))
-                            .unwrap_or(0.0),
-                    },
-                });
+    /// Vias on one exact open document, optionally filtered by net.
+    pub fn get_vias_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        net_filter: Option<&str>,
+    ) -> Result<Vec<IpcVia>> {
+        let items =
+            self.get_items_in(document, kiapi::common::types::KiCadObjectType::KotPcbVia)?;
+        Ok(vias_from_items(&items, net_filter))
+    }
+
+    /// Zones on one exact open document: copper pours, rule areas, teardrops
+    /// and graphical zones.
+    pub fn get_zones_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<Vec<IpcZone>> {
+        let items =
+            self.get_items_in(document, kiapi::common::types::KiCadObjectType::KotPcbZone)?;
+        Ok(zones_from_items(&items))
+    }
+
+    /// The board's enabled copper layers from `start` to `end`, inclusive, in
+    /// stack order. Refuses a layer the board does not have enabled and a
+    /// span that does not run downward through the stack.
+    pub fn copper_span_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<kiapi::board::types::BoardLayer>> {
+        use kiapi::board::types::BoardLayer;
+        // Stack position: F.Cu first, inner layers by number, B.Cu last.
+        fn position(name: &str) -> Option<u32> {
+            match name {
+                "F.Cu" => Some(0),
+                "B.Cu" => Some(u32::MAX),
+                _ => name
+                    .strip_prefix("In")
+                    .and_then(|rest| rest.strip_suffix(".Cu"))
+                    .and_then(|number| number.parse().ok()),
             }
         }
-        Ok(tracks)
+        let enabled = self.get_enabled_layers_in(document)?;
+        let mut copper: Vec<(u32, String)> = enabled
+            .layers
+            .iter()
+            .filter_map(|layer| Some((position(&layer.name)?, layer.name.clone())))
+            .collect();
+        copper.sort();
+        let index_of = |name: &str| copper.iter().position(|(_, enabled)| enabled == name);
+        let (Some(from), Some(to)) = (index_of(start), index_of(end)) else {
+            anyhow::bail!(
+                "layers '{start}' and '{end}' must both be enabled copper layers of this board (enabled: {})",
+                copper
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        };
+        if from >= to {
+            anyhow::bail!("start layer '{start}' must be above end layer '{end}' in the stack");
+        }
+        copper[from..=to]
+            .iter()
+            .map(|(_, name)| {
+                let layer = crate::builders::try_layer_from_name(name)?;
+                anyhow::ensure!(layer != BoardLayer::BlUndefined, "unknown layer '{name}'");
+                Ok(layer)
+            })
+            .collect()
+    }
+
+    /// Add a via of the given kind spanning `start_layer`..`end_layer`, and
+    /// return it as KiCad reported it back (`None` if KiCad returned no item).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_via_spanning_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        net_name: &str,
+        x: f64,
+        y: f64,
+        drill_mm: f64,
+        size_mm: f64,
+        kind: crate::builders::ViaKind,
+        start_layer: &str,
+        end_layer: &str,
+    ) -> Result<Option<IpcVia>> {
+        let span = self.copper_span_in(document.clone(), start_layer, end_layer)?;
+        let net_code = self.resolve_net_code_in(document.clone(), net_name)?;
+        let via = crate::builders::build_via_spanning(
+            net_name, net_code, x, y, drill_mm, size_mm, kind, &span,
+        );
+        let created = self.create_items_in_returning(
+            document.clone(),
+            vec![crate::builders::pack_any(&via, "kiapi.board.types.Via")],
+        )?;
+        // KiCad's reply is the item as sent. Once committed, a via or track
+        // that touches a pad of another net takes that pad's net, so the
+        // board is read again for what it actually holds.
+        let Some(uuid) = vias_from_items(&created, None)
+            .into_iter()
+            .next()
+            .map(|via| via.uuid)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .get_vias_in(document, None)?
+            .into_iter()
+            .find(|via| via.uuid == uuid))
+    }
+
+    /// Add one arc track through `start`, `mid`, `end`, returning it as KiCad
+    /// reported it back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_track_arc_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        net_name: &str,
+        layer: &str,
+        width_mm: f64,
+        start: (f64, f64),
+        mid: (f64, f64),
+        end: (f64, f64),
+    ) -> Result<Option<IpcTrackArc>> {
+        let net_code = self.resolve_net_code_in(document.clone(), net_name)?;
+        let arc = crate::builders::build_track_arc(
+            net_name, net_code, layer, width_mm, start.0, start.1, mid.0, mid.1, end.0, end.1,
+        );
+        let created = self.create_items_in_returning(
+            document.clone(),
+            vec![crate::builders::pack_any(&arc, "kiapi.board.types.Arc")],
+        )?;
+        let Some(uuid) = arcs_from_items(&created, None, None)
+            .into_iter()
+            .next()
+            .map(|arc| arc.uuid)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .get_track_arcs_in(document, None, None)?
+            .into_iter()
+            .find(|arc| arc.uuid == uuid))
+    }
+
+    /// Add the straight segments joining `points` in order, in a single
+    /// `CreateItems`, returning them as KiCad reported them back.
+    pub fn add_track_path_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        net_name: &str,
+        layer: &str,
+        width_mm: f64,
+        points: &[(f64, f64)],
+    ) -> Result<Vec<IpcTrack>> {
+        let net_code = self.resolve_net_code_in(document.clone(), net_name)?;
+        let items = points
+            .windows(2)
+            .map(|pair| {
+                let track = crate::builders::build_track(
+                    net_name, net_code, layer, width_mm, pair[0].0, pair[0].1, pair[1].0, pair[1].1,
+                );
+                crate::builders::pack_any(&track, "kiapi.board.types.Track")
+            })
+            .collect();
+        let created = self.create_items_in_returning(document.clone(), items)?;
+        // Read the segments back in path order, with the nets KiCad left
+        // them on after the commit (see `add_via_spanning_in`).
+        let order: Vec<String> = tracks_from_items(&created, None, None)
+            .into_iter()
+            .map(|track| track.uuid)
+            .collect();
+        let mut live: std::collections::HashMap<String, IpcTrack> = self
+            .get_tracks_in(document, None, None)?
+            .into_iter()
+            .map(|track| (track.uuid.clone(), track))
+            .collect();
+        Ok(order.iter().filter_map(|uuid| live.remove(uuid)).collect())
+    }
+
+    /// Add a rule area and return it as KiCad reported it back.
+    pub fn add_rule_area_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        spec: &crate::builders::RuleAreaSpec<'_>,
+    ) -> Result<Option<IpcZone>> {
+        let zone = crate::builders::build_rule_area(spec);
+        let created = self.create_items_in_returning(
+            document,
+            vec![crate::builders::pack_any(&zone, "kiapi.board.types.Zone")],
+        )?;
+        Ok(zones_from_items(&created).into_iter().next())
+    }
+
+    /// Add graphic shapes to the board in one `CreateItems`, returning what
+    /// KiCad reported back for each.
+    pub fn add_board_graphics_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        shapes: &[kiapi::board::types::BoardGraphicShape],
+    ) -> Result<Vec<IpcBoardGraphic>> {
+        use kiapi::common::types::graphic_shape::Geometry;
+        let items = shapes
+            .iter()
+            .map(|shape| crate::builders::pack_any(shape, "kiapi.board.types.BoardGraphicShape"))
+            .collect();
+        let created = self.create_items_in_returning(document, items)?;
+        Ok(created
+            .iter()
+            .filter(|item| crate::builders::any_is(item, "kiapi.board.types.BoardGraphicShape"))
+            .filter_map(|item| {
+                kiapi::board::types::BoardGraphicShape::decode(item.value.as_slice()).ok()
+            })
+            .map(|shape| IpcBoardGraphic {
+                uuid: shape.id.map(|id| id.value).unwrap_or_default(),
+                layer: layer_enum_to_name(shape.layer).to_string(),
+                shape: match shape.shape.and_then(|shape| shape.geometry) {
+                    Some(Geometry::Segment(_)) => "segment",
+                    Some(Geometry::Rectangle(_)) => "rectangle",
+                    Some(Geometry::Circle(_)) => "circle",
+                    Some(Geometry::Arc(_)) => "arc",
+                    Some(Geometry::Polygon(_)) => "polygon",
+                    Some(Geometry::Bezier(_)) => "bezier",
+                    None => "unknown",
+                }
+                .to_string(),
+            })
+            .collect())
+    }
+
+    /// Change settings of one existing zone and return it as read back from
+    /// the board afterwards. `Ok(None)` means the id is not a zone on that
+    /// board and nothing was sent. A copper zone is refilled after the edit.
+    pub fn edit_zone_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        uuid: &str,
+        edit: &ZoneEdit,
+    ) -> Result<Option<IpcZone>> {
+        use kiapi::board::types::zone::Settings;
+        let items = self.get_items_in(
+            document.clone(),
+            kiapi::common::types::KiCadObjectType::KotPcbZone,
+        )?;
+        let Some(mut zone) = items
+            .iter()
+            .filter(|item| crate::builders::any_is(item, "kiapi.board.types.Zone"))
+            .filter_map(|item| kiapi::board::types::Zone::decode(item.value.as_slice()).ok())
+            .find(|zone| zone.id.as_ref().is_some_and(|id| id.value == uuid))
+        else {
+            return Ok(None);
+        };
+        let is_copper = matches!(zone.settings, Some(Settings::CopperSettings(_)));
+        if (edit.clearance_mm.is_some() || edit.min_thickness_mm.is_some()) && !is_copper {
+            anyhow::bail!("clearance and min_thickness apply only to copper zones");
+        }
+        if let Some(name) = &edit.name {
+            zone.name = name.clone();
+        }
+        if let Some(priority) = edit.priority {
+            zone.priority = priority;
+        }
+        if let Some(locked) = edit.locked {
+            zone.locked = if locked {
+                kiapi::common::types::LockedState::LsLocked
+            } else {
+                kiapi::common::types::LockedState::LsUnlocked
+            } as i32;
+        }
+        if let Some(Settings::CopperSettings(copper)) = zone.settings.as_mut() {
+            if let Some(clearance) = edit.clearance_mm {
+                copper.clearance = Some(crate::builders::distance(clearance));
+            }
+            if let Some(min_thickness) = edit.min_thickness_mm {
+                copper.min_thickness = Some(crate::builders::distance(min_thickness));
+            }
+        }
+        if let Some(points) = &edit.points {
+            zone.outline = Some(kiapi::common::types::PolySet {
+                polygons: vec![kiapi::common::types::PolygonWithHoles {
+                    outline: Some(kiapi::common::types::PolyLine {
+                        nodes: points
+                            .iter()
+                            .map(|&(x, y)| kiapi::common::types::PolyLineNode {
+                                geometry: Some(
+                                    kiapi::common::types::poly_line_node::Geometry::Point(
+                                        crate::builders::vec2(x, y),
+                                    ),
+                                ),
+                            })
+                            .collect(),
+                        closed: true,
+                    }),
+                    holes: vec![],
+                }],
+            });
+        }
+        // The fill is KiCad's to recompute from the edited outline and rules.
+        zone.filled = false;
+        zone.filled_polygons.clear();
+        self.update_items_in(
+            document.clone(),
+            vec![crate::builders::pack_any(&zone, "kiapi.board.types.Zone")],
+        )?;
+        if is_copper {
+            self.refill_zones()?;
+        }
+        Ok(self
+            .get_zones_in(document)?
+            .into_iter()
+            .find(|zone| zone.uuid == uuid))
+    }
+
+    /// Flags of every placed footprint on one exact open document.
+    pub fn get_footprint_flags_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<Vec<IpcFootprintFlags>> {
+        let items = self.get_items_in(
+            document,
+            kiapi::common::types::KiCadObjectType::KotPcbFootprint,
+        )?;
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).ok()
+            })
+            .map(|footprint| footprint_flags(&footprint))
+            .collect())
+    }
+
+    /// Change the assembly and lock flags of the footprint with this
+    /// reference, and return its flags as read back afterwards. `Ok(None)`
+    /// means no footprint has that reference and nothing was sent; more than
+    /// one is an error, since the edit could not say which was meant.
+    pub fn set_footprint_flags_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        reference: &str,
+        edit: &FootprintFlagsEdit,
+    ) -> Result<Option<IpcFootprintFlags>> {
+        let items = self.get_items_in(
+            document.clone(),
+            kiapi::common::types::KiCadObjectType::KotPcbFootprint,
+        )?;
+        let mut matches = items
+            .iter()
+            .filter_map(|item| {
+                kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).ok()
+            })
+            .filter(|footprint| footprint_reference(footprint) == reference)
+            .collect::<Vec<_>>();
+        if matches.len() > 1 {
+            anyhow::bail!(
+                "{} footprints share the reference '{reference}'; resolve the duplicate first",
+                matches.len()
+            );
+        }
+        let Some(mut footprint) = matches.pop() else {
+            return Ok(None);
+        };
+        let uuid = footprint
+            .id
+            .as_ref()
+            .map(|id| id.value.clone())
+            .unwrap_or_default();
+        let attributes = footprint.attributes.get_or_insert_with(Default::default);
+        if let Some(value) = edit.do_not_populate {
+            attributes.do_not_populate = value;
+        }
+        if let Some(value) = edit.exclude_from_bom {
+            attributes.exclude_from_bill_of_materials = value;
+        }
+        if let Some(value) = edit.exclude_from_position_files {
+            attributes.exclude_from_position_files = value;
+        }
+        if let Some(locked) = edit.locked {
+            footprint.locked = if locked {
+                kiapi::common::types::LockedState::LsLocked
+            } else {
+                kiapi::common::types::LockedState::LsUnlocked
+            } as i32;
+        }
+        self.update_items_in(
+            document.clone(),
+            vec![crate::builders::pack_any(
+                &footprint,
+                "kiapi.board.types.FootprintInstance",
+            )],
+        )?;
+        Ok(self
+            .get_footprint_flags_in(document)?
+            .into_iter()
+            .find(|flags| flags.uuid == uuid))
+    }
+
+    /// Delete one observed via from the requested board.
+    ///
+    /// The UUID must first be proven to be a via on that board, and a second
+    /// query decides the outcome. An `Err` means nothing was established
+    /// before KiCad accepted a delete (the board is not open, the first query
+    /// failed, or KiCad refused the command).
+    pub fn delete_via_verified(
+        &self,
+        requested: &Path,
+        uuid: &str,
+    ) -> Result<VerifiedDelete<IpcVia>> {
+        let document = self.find_open_board(requested)?;
+        let before = self.get_vias_in(document.clone(), None)?;
+        let Some(via) = before.into_iter().find(|via| via.uuid == uuid) else {
+            return Ok(VerifiedDelete::NotFound);
+        };
+        self.delete_items_in(document.clone(), vec![uuid.to_string()])?;
+        Ok(match self.get_vias_in(document, None) {
+            Ok(after) if after.iter().any(|candidate| candidate.uuid == uuid) => {
+                VerifiedDelete::StillPresent(via)
+            }
+            Ok(_) => VerifiedDelete::Deleted(via),
+            Err(error) => VerifiedDelete::ReadbackFailed(via, format!("{error:#}")),
+        })
+    }
+
+    /// Delete one observed zone (copper pour, rule area, …) from the requested
+    /// board, with the same proof before and after as
+    /// [`Self::delete_via_verified`].
+    pub fn delete_zone_verified(
+        &self,
+        requested: &Path,
+        uuid: &str,
+    ) -> Result<VerifiedDelete<IpcZone>> {
+        let document = self.find_open_board(requested)?;
+        let before = self.get_zones_in(document.clone())?;
+        let Some(zone) = before.into_iter().find(|zone| zone.uuid == uuid) else {
+            return Ok(VerifiedDelete::NotFound);
+        };
+        self.delete_items_in(document.clone(), vec![uuid.to_string()])?;
+        Ok(match self.get_zones_in(document) {
+            Ok(after) if after.iter().any(|candidate| candidate.uuid == uuid) => {
+                VerifiedDelete::StillPresent(zone)
+            }
+            Ok(_) => VerifiedDelete::Deleted(zone),
+            Err(error) => VerifiedDelete::ReadbackFailed(zone, format!("{error:#}")),
+        })
+    }
+
+    /// Tracks, arcs and vias of one exact open document in a single
+    /// `GetItems` round trip, so sums over them describe one board state and
+    /// cost one request instead of three.
+    ///
+    /// `KOT_PCB_TRACE` is a family selector on some KiCad builds and may
+    /// return arcs or vias beside straight tracks; each item is therefore
+    /// routed by its declared type and counted once by id.
+    pub fn get_routing_items_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<(Vec<IpcTrack>, Vec<IpcTrackArc>, Vec<IpcVia>)> {
+        use kiapi::common::types::KiCadObjectType as Kind;
+        let items = self.get_items_of_types_in(
+            document,
+            &[Kind::KotPcbTrace, Kind::KotPcbArc, Kind::KotPcbVia],
+        )?;
+        let mut tracks = tracks_from_items(&items, None, None);
+        let mut arcs = arcs_from_items(&items, None, None);
+        let mut vias = vias_from_items(&items, None);
+        let mut seen = std::collections::HashSet::new();
+        tracks.retain(|item| item.uuid.is_empty() || seen.insert(item.uuid.clone()));
+        arcs.retain(|item| item.uuid.is_empty() || seen.insert(item.uuid.clone()));
+        vias.retain(|item| item.uuid.is_empty() || seen.insert(item.uuid.clone()));
+        Ok((tracks, arcs, vias))
     }
 
     /// Move a footprint to a new position.
@@ -5842,6 +6736,25 @@ mod diagnostic_tests {
             (nng::Error::Protocol, HandshakeFailed),
             (nng::Error::AddressInvalid, TransportError),
             (nng::Error::OutOfMemory, TransportError),
+            // Raw system errors NNG passes through: the peer hanging up
+            // mid-handshake is ENOTCONN (57 on macOS, 107 on Linux) or EPIPE.
+            (
+                nng::Error::SystemErr(
+                    std::io::Error::from(std::io::ErrorKind::BrokenPipe)
+                        .raw_os_error()
+                        .unwrap_or(32) as u32,
+                ),
+                HandshakeFailed,
+            ),
+            (nng::Error::SystemErr(32), HandshakeFailed),
+            (
+                nng::Error::SystemErr(if cfg!(target_os = "linux") { 107 } else { 57 }),
+                if cfg!(unix) {
+                    HandshakeFailed
+                } else {
+                    TransportError
+                },
+            ),
         ];
         for (error, expected) in cases {
             assert_eq!(

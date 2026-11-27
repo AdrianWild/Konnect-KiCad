@@ -185,6 +185,52 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_rotate_schematic_component(args, ctx).await }
         ),
         tool!(
+            "mirror_schematic_component",
+            "Mirror a symbol that is already placed, or remove its mirror: eeschema's \
+             Mirror Horizontally / Vertically. `mirror` is absolute, in eeschema's own \
+             vocabulary — 'y' flips left-right (negates screen-X), 'x' flips top-bottom \
+             (negates screen-Y), 'none' removes the reflection — and is applied to every \
+             placed unit of the component. It is not interchangeable with a 180° rotation \
+             for a symbol whose pins are not symmetric. Does NOT adjust connected wires: \
+             pins on the flipped side move, so re-check connectivity afterwards. Field text \
+             is reflected with the body. Junction dots are re-judged where the pins moved, \
+             and a no-connect flag travels with the pin it protects; the mirror is refused \
+             before writing when that pin cannot be followed one-to-one.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string" },
+                    "reference": { "type": "string" },
+                    "mirror": { "type": "string", "enum": ["x", "y", "none"], "description": "'y' = mirror horizontally (left-right), 'x' = mirror vertically (top-bottom), 'none' = remove the mirror." }
+                },
+                "required": ["schematic", "reference", "mirror"]
+            }),
+            |args, ctx| async move { handle_mirror_schematic_component(args, ctx).await }
+        ),
+        tool!(
+            "set_schematic_component_attributes",
+            "Set the assembly and simulation flags of one or more placed components: \
+             Do-Not-Populate (`dnp`), Exclude from BOM (`in_bom`: false), Exclude from board \
+             (`on_board`: false) and Exclude from simulation (`exclude_from_sim`). A flag that \
+             is omitted is left as it is. Applied to every placed unit of each reference, in \
+             one atomic write; if any reference cannot be resolved nothing is written. The \
+             response is read back from the saved file. These are the flags kicad-cli's BOM \
+             and position exports and Update PCB from Schematic act on.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string" },
+                    "references": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Reference designators, e.g. ['R5', 'C12']." },
+                    "dnp": { "type": "boolean", "description": "true = Do Not Populate." },
+                    "in_bom": { "type": "boolean", "description": "false = exclude from the bill of materials." },
+                    "on_board": { "type": "boolean", "description": "false = exclude from the board (no footprint is transferred to the PCB)." },
+                    "exclude_from_sim": { "type": "boolean", "description": "true = exclude from SPICE simulation." }
+                },
+                "required": ["schematic", "references"]
+            }),
+            |args, ctx| async move { handle_set_schematic_component_attributes(args, ctx).await }
+        ),
+        tool!(
             "move_connected",
             "REFUSED until implemented: moving a symbol while stretching its connected              wires is not built yet. Calling this returns an error naming              move_schematic_component as the working alternative — it moves the symbol              only, leaving wires where they are.",
             // No parameters: the handler refuses unconditionally, and the
@@ -1077,13 +1123,45 @@ fn component_target_from_source(
     content: &str,
     reference: &str,
 ) -> Result<ComponentTarget, ComponentDeleteTargetError> {
-    let tree =
-        parse_sexp(content).map_err(|error| ComponentDeleteTargetError::from_sexp(path, error))?;
-    let indexed = indexed_uuid_items(path, content)?;
-    let instances = extract_symbol_instances(&tree)
-        .into_iter()
-        .filter(|instance| instance.reference == reference)
-        .collect::<Vec<_>>();
+    let mut targets = component_targets_from_source(path, content, &[reference])?;
+    Ok(targets.remove(0))
+}
+
+/// Resolve several references against one source with a single parse and a
+/// single item index. Resolving them one at a time re-parses the whole sheet
+/// per reference, which made a bulk edit quadratic in practice: 68 parts on a
+/// 380 kB sheet took ~0.5 s against ~40 ms for one.
+///
+/// All-or-nothing, in the order given: the first reference that cannot be
+/// resolved is the error, and no target is returned.
+fn component_targets_from_source(
+    path: &std::path::Path,
+    content: &str,
+    references: &[&str],
+) -> Result<Vec<ComponentTarget>, ComponentDeleteTargetError> {
+    let tree = crate::tools::parse_sexp_shared(content)
+        .map_err(|error| ComponentDeleteTargetError::from_sexp(path, error))?;
+    let indexed = indexed_uuid_items_from_tree(path, content, &tree)?;
+    let all_instances = extract_symbol_instances(&tree);
+    references
+        .iter()
+        .map(|reference| {
+            let instances = all_instances
+                .iter()
+                .filter(|instance| instance.reference == *reference)
+                .cloned()
+                .collect::<Vec<_>>();
+            component_target_from_parts(path, &indexed, instances, reference)
+        })
+        .collect()
+}
+
+fn component_target_from_parts(
+    path: &std::path::Path,
+    indexed: &BTreeMap<String, IndexedSchematicItem>,
+    instances: Vec<konnect_sexp::schematic::SymbolInstance>,
+    reference: &str,
+) -> Result<ComponentTarget, ComponentDeleteTargetError> {
     if instances.is_empty() {
         return Err(ComponentDeleteTargetError::stale(
             path,
@@ -1417,6 +1495,10 @@ fn component_mutation_readback_from_schematic(
             "rotation": symbol.at.rotation.unwrap_or(0.0),
             "mirror_x": unit_mirror.contains('x'),
             "mirror_y": unit_mirror.contains('y'),
+            "dnp": symbol.dnp,
+            "in_bom": symbol.in_bom,
+            "on_board": symbol.on_board,
+            "exclude_from_sim": symbol.exclude_from_sim.unwrap_or(false),
             "lib_id": symbol.lib_id,
             "fields": fields,
             "field_placements": field_placements,
@@ -1440,6 +1522,10 @@ fn component_mutation_readback_from_schematic(
         "rotation": anchor.at.rotation.unwrap_or(0.0),
         "mirror_x": anchor_mirror.contains('x'),
         "mirror_y": anchor_mirror.contains('y'),
+        "dnp": anchor.dnp,
+        "in_bom": anchor.in_bom,
+        "on_board": anchor.on_board,
+        "exclude_from_sim": anchor.exclude_from_sim.unwrap_or(false),
         "unit_count": units.len(),
         "units": units,
         "fields": fields
@@ -1657,6 +1743,10 @@ fn copy_component_observation(result: &mut serde_json::Value, observed: &serde_j
         "rotation",
         "mirror_x",
         "mirror_y",
+        "dnp",
+        "in_bom",
+        "on_board",
+        "exclude_from_sim",
         "unit_count",
         "units",
         "fields",
@@ -1847,6 +1937,62 @@ pub(crate) fn indexed_uuid_items(
     for (start, end) in ranges {
         let node = parse_sexp(&content[start..end])
             .map_err(|error| ComponentDeleteTargetError::from_sexp(path, error))?;
+        let Some(uuid) = node.find_str("uuid") else {
+            continue;
+        };
+        let item = IndexedSchematicItem {
+            kind: node.head().unwrap_or("unknown").to_owned(),
+            source: content[start..end].to_owned(),
+        };
+        if let Some(previous) = items.insert(uuid.to_owned(), item) {
+            return Err(ComponentDeleteTargetError::Ambiguous {
+                target: format!("schematic UUID {uuid}"),
+                candidates: vec![previous.kind, node.head().unwrap_or("unknown").to_owned()],
+            });
+        }
+    }
+    Ok(items)
+}
+
+/// [`indexed_uuid_items`] for a caller that has already parsed `content`
+/// into `tree`: the same index, without parsing every block a second time.
+///
+/// Resolving a component used to parse the sheet twice — once whole, once
+/// block by block here — which profiled at about a third of the resolver and
+/// a sixth of every single-component edit on a 380 kB sheet (most of which is
+/// the embedded `lib_symbols`, parsed only to learn it has no UUID).
+///
+/// The root's list children and the direct child blocks are the same items in
+/// the same order. That correspondence is checked — count, and each block's
+/// head — and anything unexpected falls back to the independent parse, so
+/// this can be faster but never different.
+fn indexed_uuid_items_from_tree(
+    path: &std::path::Path,
+    content: &str,
+    tree: &konnect_sexp::SexpNode,
+) -> Result<BTreeMap<String, IndexedSchematicItem>, ComponentDeleteTargetError> {
+    let ranges = find_direct_child_blocks(content, "kicad_sch");
+    let blocks: Vec<&konnect_sexp::SexpNode> = tree
+        .children()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|node| node.children().is_some())
+        .collect();
+    let aligned = !ranges.is_empty()
+        && tree.head() == Some("kicad_sch")
+        && blocks.len() == ranges.len()
+        && blocks.iter().zip(&ranges).all(|(node, (start, end))| {
+            node.head().is_some_and(|head| {
+                content[*start..*end]
+                    .strip_prefix('(')
+                    .is_some_and(|rest| rest.starts_with(head))
+            })
+        });
+    if !aligned {
+        return indexed_uuid_items(path, content);
+    }
+    let mut items = BTreeMap::new();
+    for (node, (start, end)) in blocks.into_iter().zip(ranges) {
         let Some(uuid) = node.find_str("uuid") else {
             continue;
         };
@@ -3019,6 +3165,10 @@ async fn handle_get_schematic_component(
                 "rotation": symbol.at.rotation.unwrap_or(0.0),
                 "mirror_x": unit_mirror.contains('x'),
                 "mirror_y": unit_mirror.contains('y'),
+                "dnp": symbol.dnp,
+                "in_bom": symbol.in_bom,
+                "on_board": symbol.on_board,
+                "exclude_from_sim": symbol.exclude_from_sim.unwrap_or(false),
                 "uuid": symbol.uuid
             })
         })
@@ -3033,6 +3183,10 @@ async fn handle_get_schematic_component(
         "rotation": rotation,
         "mirror_x": mirror.contains('x'),
         "mirror_y": mirror.contains('y'),
+        "dnp": anchor.dnp,
+        "in_bom": anchor.in_bom,
+        "on_board": anchor.on_board,
+        "exclude_from_sim": anchor.exclude_from_sim.unwrap_or(false),
         "uuid": anchor.uuid,
         "unit_count": units.len(),
         "units": units,
@@ -3064,6 +3218,10 @@ async fn handle_list_schematic_components(
                 "rotation": rotation,
                 "mirror_x": mirror.contains('x'),
                 "mirror_y": mirror.contains('y'),
+                "dnp": sym.dnp,
+                "in_bom": sym.in_bom,
+                "on_board": sym.on_board,
+                "exclude_from_sim": sym.exclude_from_sim.unwrap_or(false),
                 "properties": symbol_properties(sym)
             })
         })
@@ -3152,6 +3310,279 @@ async fn handle_move_schematic_component(
     });
     copy_component_observation(&mut result, &observed);
     Ok(CallToolResult::json(&result))
+}
+
+async fn handle_mirror_schematic_component(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let sch_path = get_path(args, "schematic")?;
+    let reference = match require_str(args, "reference") {
+        Ok(r) => r.to_string(),
+        Err(e) => return Ok(e),
+    };
+    // `mirror_arg` reads an absent value as "no mirror", which is right when
+    // placing but would make a forgotten argument silently un-mirror a symbol.
+    if args.get("mirror").is_none_or(serde_json::Value::is_null) {
+        return Ok(crate::tools::invalid_arg(
+            "mirror",
+            "required: \"x\", \"y\" or \"none\"",
+        ));
+    }
+    let mirror = match mirror_arg(args, "mirror") {
+        Ok(mirror) => mirror,
+        Err(error) => return Ok(error),
+    };
+
+    let before_source = read_consistent(&sch_path)?;
+    let mut sch = cse::Schematic::from_source(&sch_path, before_source.clone())?;
+    let mut target = match component_target_from_source(&sch_path, &before_source, &reference) {
+        Ok(target) => target,
+        Err(error) => return Ok(error.into_result()),
+    };
+    let selected = target.uuids().into_iter().collect::<BTreeSet<_>>();
+    // Axes, not tokens: `(mirror none)` and no token are the same placement.
+    let axes = |token: Option<&str>| {
+        let token = token.unwrap_or("");
+        (token.contains('x'), token.contains('y'))
+    };
+    let mut changed_units = 0usize;
+    for symbol in sch
+        .symbols
+        .iter_mut()
+        .filter(|symbol| selected.contains(&symbol.uuid))
+    {
+        if axes(symbol.mirror.as_deref()) != axes(mirror) {
+            changed_units += 1;
+            // Reflects the field text with the body (#613).
+            symbol.set_mirror(mirror);
+        }
+    }
+    if changed_units == 0 {
+        // Restating the reflection a symbol already has writes nothing; the
+        // response is still the saved file's state.
+        let observed = match load_component_mutation_readback(&sch_path, &target)? {
+            Ok(observed) => observed,
+            Err(error) => return Ok(error),
+        };
+        let mut result = json!({
+            "mirrored": observed["reference"],
+            "mirrored_units": 0,
+            "placements": observed["units"],
+            "junctions_added_count": 0,
+            "junctions_pruned_count": 0,
+            "no_connects_moved_count": 0,
+            "no_connects_moved": []
+        });
+        copy_component_observation(&mut result, &observed);
+        return Ok(CallToolResult::json(&result));
+    }
+    for unit in &mut target.units {
+        unit.mirror = mirror.map(str::to_owned);
+    }
+    // A reflection relocates pin endpoints exactly as a move or a turn does,
+    // so the markers on those pins travel with them here too.
+    let carried = match carry_no_connects(&sch_path, &before_source, &mut sch) {
+        Ok(carried) => carried,
+        Err(error) => return Ok(error),
+    };
+    let candidate = sch.to_source();
+    let (candidate, added, pruned) = reconcile_junctions_for_placement(&before_source, candidate);
+    write_atomic_if_unchanged(&sch_path, &before_source, &candidate)?;
+    let moved_markers =
+        match observed_no_connect_moves(&sch_path, "mirror_schematic_component", &carried)? {
+            Ok(moved) => moved,
+            Err(error) => return Ok(error),
+        };
+    let observed = match load_component_mutation_readback(&sch_path, &target)? {
+        Ok(observed) => observed,
+        Err(error) => return Ok(error),
+    };
+    let mut result = json!({
+        "mirrored": observed["reference"],
+        "mirrored_units": changed_units,
+        "placements": observed["units"],
+        "junctions_added_count": added,
+        "junctions_pruned_count": pruned,
+        "no_connects_moved_count": moved_markers.len(),
+        "no_connects_moved": moved_markers
+    });
+    copy_component_observation(&mut result, &observed);
+    Ok(CallToolResult::json(&result))
+}
+
+/// A present-but-malformed flag is an error, never "leave it alone".
+fn optional_flag(args: &serde_json::Value, key: &str) -> Result<Option<bool>, CallToolResult> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(crate::tools::invalid_arg(key, "expected true or false")),
+    }
+}
+
+async fn handle_set_schematic_component_attributes(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let sch_path = get_path(args, "schematic")?;
+    let references = match crate::tools::require_array(args, "references") {
+        Ok(values) => values,
+        Err(error) => return Ok(error),
+    };
+    let mut wanted_references: Vec<String> = Vec::with_capacity(references.len());
+    for value in references {
+        let Some(reference) = value.as_str().filter(|reference| !reference.is_empty()) else {
+            return Ok(crate::tools::invalid_arg(
+                "references",
+                "every entry must be a non-empty reference designator string",
+            ));
+        };
+        if !wanted_references.iter().any(|seen| seen == reference) {
+            wanted_references.push(reference.to_string());
+        }
+    }
+    if wanted_references.is_empty() {
+        return Ok(crate::tools::invalid_arg(
+            "references",
+            "give at least one reference designator",
+        ));
+    }
+    let (dnp, in_bom, on_board, exclude_from_sim) = match (
+        optional_flag(args, "dnp"),
+        optional_flag(args, "in_bom"),
+        optional_flag(args, "on_board"),
+        optional_flag(args, "exclude_from_sim"),
+    ) {
+        (Ok(dnp), Ok(in_bom), Ok(on_board), Ok(exclude_from_sim)) => {
+            (dnp, in_bom, on_board, exclude_from_sim)
+        }
+        (Err(error), ..) | (_, Err(error), ..) | (_, _, Err(error), _) | (.., Err(error)) => {
+            return Ok(error)
+        }
+    };
+    if dnp.is_none() && in_bom.is_none() && on_board.is_none() && exclude_from_sim.is_none() {
+        return Ok(crate::tools::invalid_arg(
+            "dnp",
+            "nothing to set: give at least one of dnp, in_bom, on_board, exclude_from_sim",
+        ));
+    }
+
+    let before_source = read_consistent(&sch_path)?;
+    let mut sch = cse::Schematic::from_source(&sch_path, before_source.clone())?;
+    // Resolve every reference before changing anything: one unknown
+    // designator refuses the whole call.
+    // One parse for the whole list, however many references are named.
+    let reference_names = wanted_references
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let targets = match component_targets_from_source(&sch_path, &before_source, &reference_names) {
+        Ok(targets) => targets,
+        Err(error) => return Ok(error.into_result()),
+    };
+    let selected = targets
+        .iter()
+        .flat_map(ComponentTarget::uuids)
+        .collect::<BTreeSet<_>>();
+    let mut changed_units = 0usize;
+    for symbol in sch
+        .symbols
+        .iter_mut()
+        .filter(|symbol| selected.contains(&symbol.uuid))
+    {
+        let before = (
+            symbol.dnp,
+            symbol.in_bom,
+            symbol.on_board,
+            symbol.exclude_from_sim,
+        );
+        if let Some(value) = dnp {
+            symbol.dnp = value;
+        }
+        if let Some(value) = in_bom {
+            symbol.in_bom = value;
+        }
+        if let Some(value) = on_board {
+            symbol.on_board = value;
+        }
+        if let Some(value) = exclude_from_sim {
+            // Absent and `no` mean the same; do not add the token just to
+            // restate the default on a file that never carried it.
+            if value || symbol.exclude_from_sim.is_some() {
+                symbol.exclude_from_sim = Some(value);
+            }
+        }
+        let after = (
+            symbol.dnp,
+            symbol.in_bom,
+            symbol.on_board,
+            symbol.exclude_from_sim,
+        );
+        if before != after {
+            changed_units += 1;
+        }
+    }
+    // Restating the flags a component already has writes nothing.
+    if changed_units > 0 {
+        let candidate = sch.to_source();
+        write_atomic_if_unchanged(&sch_path, &before_source, &candidate)?;
+    }
+
+    // Report, and verify, from the saved file.
+    let committed = cse::Schematic::load(&sch_path)?;
+    let mut components = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let mut units = Vec::with_capacity(target.units.len());
+        for unit in &target.units {
+            let Some(symbol) = committed
+                .symbols
+                .iter()
+                .find(|symbol| symbol.uuid == unit.uuid)
+            else {
+                return Ok(ComponentDeleteTargetError::stale(
+                    &sch_path,
+                    "bound unit missing from readback",
+                )
+                .into_result());
+            };
+            let observed_sim = symbol.exclude_from_sim.unwrap_or(false);
+            for (flag, requested, observed) in [
+                ("dnp", dnp, symbol.dnp),
+                ("in_bom", in_bom, symbol.in_bom),
+                ("on_board", on_board, symbol.on_board),
+                ("exclude_from_sim", exclude_from_sim, observed_sim),
+            ] {
+                if requested.is_some_and(|requested| requested != observed) {
+                    return Ok(ComponentDeleteTargetError::stale(
+                        &sch_path,
+                        format!(
+                            "observed {flag} differs from the requested value for UUID {}",
+                            unit.uuid
+                        ),
+                    )
+                    .into_result());
+                }
+            }
+            units.push(json!({
+                "uuid": symbol.uuid,
+                "unit": symbol.unit,
+                "dnp": symbol.dnp,
+                "in_bom": symbol.in_bom,
+                "on_board": symbol.on_board,
+                "exclude_from_sim": observed_sim
+            }));
+        }
+        components.push(json!({
+            "reference": target.reference,
+            "unit_count": units.len(),
+            "units": units
+        }));
+    }
+    Ok(CallToolResult::json(&json!({
+        "schematic": sch_path.display().to_string(),
+        "components": components,
+        "changed_units": changed_units
+    })))
 }
 
 async fn handle_rotate_schematic_component(
@@ -9345,5 +9776,419 @@ mod rotate_junction_reconciliation_tests {
 
         assert_eq!(extract_error_kind(&result).as_deref(), Some("stale_target"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), SHEET);
+    }
+}
+
+/// The served `mirror_schematic_component` and
+/// `set_schematic_component_attributes` handlers: what reaches the file, what
+/// is refused before it, and that the response is the saved file's own state.
+///
+/// The mirror cases reuse `mirror_fields_kicad10.kicad_sch`, whose twins are
+/// the same symbols placed reflected outright (see its README), so the
+/// expected field positions are the fixture's, not this handler's.
+#[cfg(test)]
+mod mirror_and_attribute_tool_tests {
+    use super::*;
+    use crate::mcp::protocol::ToolContent;
+    use crate::tools::ServerConfig;
+    use std::sync::Arc;
+
+    const MIRROR_SHEET: &str = include_str!("../../tests/fixtures/mirror_fields_kicad10.kicad_sch");
+    const NO_CONNECT_SHEET: &str =
+        include_str!("../../tests/fixtures/no_connect_carry_kicad10.kicad_sch");
+    const TWIN_OFFSET_MM: f64 = 25.4;
+
+    fn context() -> ToolContext {
+        ToolContext::new(
+            ServerConfig {
+                kicad_cli: String::new(),
+                kicad_binary: String::new(),
+                ipc_address: String::new(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    fn sheet(source: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sheet.kicad_sch");
+        std::fs::write(&path, source).unwrap();
+        (directory, path)
+    }
+
+    fn body(result: &CallToolResult) -> serde_json::Value {
+        assert!(!result.is_error, "{result:?}");
+        let ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text result");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn refusal(result: &CallToolResult) -> String {
+        assert!(result.is_error, "expected a refusal, got {result:?}");
+        let ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text result");
+        };
+        text.clone()
+    }
+
+    async fn component(path: &std::path::Path, reference: &str) -> serde_json::Value {
+        body(
+            &handle_get_schematic_component(
+                &json!({ "schematic": path, "reference": reference }),
+                &context(),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    /// (x, y) of a field as the saved file states it, in nanometres so
+    /// equality is exact, lifted by `lift_mm`.
+    fn field_nm(path: &std::path::Path, reference: &str, field: &str, lift_mm: f64) -> (i64, i64) {
+        let schematic = cse::Schematic::load(path).unwrap();
+        let symbol = schematic
+            .symbols
+            .iter()
+            .find(|symbol| symbol.reference() == Some(reference))
+            .expect("placed symbol");
+        let at = symbol
+            .properties
+            .iter()
+            .find(|property| property.name == field)
+            .and_then(|property| {
+                property
+                    .sub_nodes
+                    .iter()
+                    .filter(|node| node.tag() == Some("at"))
+                    .find_map(cse::At::from_sexp)
+            })
+            .expect("field position");
+        let nm = |value: f64| (value * 1e6).round() as i64;
+        (nm(at.x), nm(at.y - lift_mm))
+    }
+
+    #[tokio::test]
+    async fn mirroring_a_placed_symbol_lands_its_fields_on_the_reflected_twin() {
+        // (symbol, requested mirror, twin placed with that reflection)
+        for (reference, mirror, twin) in [
+            ("D1", "x", "D2"),
+            ("U1", "y", "U2"),
+            ("U3", "x", "U4"),
+            ("U5", "y", "U6"),
+            ("U7", "none", "U8"),
+        ] {
+            let (_directory, path) = sheet(MIRROR_SHEET);
+            let twin_before = component(&path, twin).await;
+            let result = body(
+                &handle_mirror_schematic_component(
+                    &json!({ "schematic": path, "reference": reference, "mirror": mirror }),
+                    &context(),
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(result["mirrored"], reference);
+            assert_eq!(result["mirror_x"], mirror == "x", "{reference}");
+            assert_eq!(result["mirror_y"], mirror == "y", "{reference}");
+            assert_eq!(result["mirrored_units"], 1, "{reference}");
+            for field in ["Reference", "Value"] {
+                let landed = field_nm(&path, reference, field, 0.0);
+                assert_eq!(
+                    landed,
+                    field_nm(&path, twin, field, TWIN_OFFSET_MM),
+                    "{reference} {field} did not land on {twin}'s"
+                );
+                // The response states the same position the file does.
+                let reported = &result["units"][0]["field_placements"][field];
+                let nm = |value: &serde_json::Value| (value.as_f64().unwrap() * 1e6).round() as i64;
+                assert_eq!((nm(&reported["x"]), nm(&reported["y"])), landed);
+            }
+            // The response is the saved file's state, and the file still parses.
+            let saved = std::fs::read_to_string(&path).unwrap();
+            konnect_sexp::parse_sexp(&saved).unwrap();
+            let reread = component(&path, reference).await;
+            assert_eq!(reread["mirror_x"], result["mirror_x"]);
+            assert_eq!(reread["mirror_y"], result["mirror_y"]);
+            // Nothing else on the sheet moved.
+            assert_eq!(component(&path, twin).await, twin_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_unknown_mirror_is_refused_without_writing() {
+        let (_directory, path) = sheet(MIRROR_SHEET);
+        for args in [
+            json!({ "schematic": path, "reference": "U5" }),
+            json!({ "schematic": path, "reference": "U5", "mirror": null }),
+            json!({ "schematic": path, "reference": "U5", "mirror": "xy" }),
+            json!({ "schematic": path, "reference": "U5", "mirror": true }),
+            json!({ "schematic": path, "reference": "NOPE1", "mirror": "x" }),
+        ] {
+            let result = handle_mirror_schematic_component(&args, &context())
+                .await
+                .unwrap();
+            refusal(&result);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                MIRROR_SHEET,
+                "a refused mirror changed the file: {args}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restating_the_current_mirror_leaves_the_file_byte_identical() {
+        let (_directory, path) = sheet(MIRROR_SHEET);
+        // U5 is placed `(mirror x)`; D1 carries no mirror.
+        for (reference, mirror) in [("U5", "x"), ("D1", "none")] {
+            body(
+                &handle_mirror_schematic_component(
+                    &json!({ "schematic": path, "reference": reference, "mirror": mirror }),
+                    &context(),
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), MIRROR_SHEET);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_connect_flag_follows_its_pin_through_a_mirror() {
+        // R2 stands at (158.75, 160.02) with pin 1 at y 156.21 under a
+        // no-connect flag. Flipping it top-to-bottom sends pin 1 to y 163.83.
+        let (_directory, path) = sheet(NO_CONNECT_SHEET);
+        let result = body(
+            &handle_mirror_schematic_component(
+                &json!({ "schematic": path, "reference": "R2", "mirror": "x" }),
+                &context(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(result["no_connects_moved_count"], 1, "{result}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let tree = konnect_sexp::parse_sexp(&saved).unwrap();
+        let markers: Vec<(f64, f64)> = tree
+            .find_all("no_connect")
+            .into_iter()
+            .filter_map(|marker| {
+                let at = marker.find("at")?;
+                Some((at.get_f64(1)?, at.get_f64(2)?))
+            })
+            .collect();
+        assert!(
+            markers
+                .iter()
+                .any(|(x, y)| (x - 158.75).abs() < 1e-6 && (y - 163.83).abs() < 1e-6),
+            "marker did not follow pin 1: {markers:?}"
+        );
+        assert!(
+            !markers
+                .iter()
+                .any(|(x, y)| (x - 158.75).abs() < 1e-6 && (y - 156.21).abs() < 1e-6),
+            "marker was left behind on the old pin position: {markers:?}"
+        );
+    }
+
+    async fn set_attributes(path: &std::path::Path, mut args: serde_json::Value) -> CallToolResult {
+        args["schematic"] = json!(path);
+        handle_set_schematic_component_attributes(&args, &context())
+            .await
+            .unwrap()
+    }
+
+    /// The four flags of every placed symbol, by reference.
+    fn flags(path: &std::path::Path) -> BTreeMap<String, (bool, bool, bool, Option<bool>)> {
+        cse::Schematic::load(path)
+            .unwrap()
+            .symbols
+            .iter()
+            .map(|symbol| {
+                (
+                    symbol.reference().unwrap_or("?").to_string(),
+                    (
+                        symbol.dnp,
+                        symbol.in_bom,
+                        symbol.on_board,
+                        symbol.exclude_from_sim,
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn flags_are_set_on_the_named_components_only_and_read_back() {
+        let (_directory, path) = sheet(MIRROR_SHEET);
+        let before = flags(&path);
+        let result = body(
+            &set_attributes(
+                &path,
+                json!({ "references": ["D1", "U1", "D1"], "dnp": true, "in_bom": false }),
+            )
+            .await,
+        );
+        assert_eq!(result["changed_units"], 2, "{result}");
+        assert_eq!(result["components"].as_array().unwrap().len(), 2);
+        for component in result["components"].as_array().unwrap() {
+            assert_eq!(component["units"][0]["dnp"], true);
+            assert_eq!(component["units"][0]["in_bom"], false);
+            assert_eq!(component["units"][0]["on_board"], true);
+        }
+        let after = flags(&path);
+        for (reference, state) in &after {
+            if reference == "D1" || reference == "U1" {
+                assert_eq!(
+                    (state.0, state.1, state.2),
+                    (true, false, true),
+                    "{reference}"
+                );
+            } else {
+                assert_eq!(state, &before[reference], "{reference} was touched");
+            }
+        }
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.matches("(dnp yes)").count(), 2);
+        // The single-component readback reports the same flags.
+        let d1 = component(&path, "D1").await;
+        assert_eq!(d1["dnp"], true);
+        assert_eq!(d1["in_bom"], false);
+
+        // Restating them writes nothing.
+        let again =
+            body(&set_attributes(&path, json!({ "references": ["D1", "U1"], "dnp": true })).await);
+        assert_eq!(again["changed_units"], 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+        // And they can be turned back.
+        body(
+            &set_attributes(
+                &path,
+                json!({ "references": ["D1", "U1"], "dnp": false, "in_bom": true }),
+            )
+            .await,
+        );
+        assert_eq!(flags(&path), before);
+        konnect_sexp::parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn exclude_from_sim_and_on_board_reach_the_file() {
+        let (_directory, path) = sheet(MIRROR_SHEET);
+        let result = body(
+            &set_attributes(
+                &path,
+                json!({ "references": ["U3"], "exclude_from_sim": true, "on_board": false }),
+            )
+            .await,
+        );
+        assert_eq!(
+            result["components"][0]["units"][0]["exclude_from_sim"],
+            true
+        );
+        assert_eq!(result["components"][0]["units"][0]["on_board"], false);
+        assert_eq!(flags(&path)["U3"], (false, true, false, Some(true)));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_reference_or_malformed_flag_refuses_the_whole_call() {
+        let (_directory, path) = sheet(MIRROR_SHEET);
+        for args in [
+            json!({ "references": ["D1", "NOPE9"], "dnp": true }),
+            json!({ "references": ["D1"] }),
+            json!({ "references": [], "dnp": true }),
+            json!({ "references": ["D1"], "dnp": "yes" }),
+            json!({ "references": ["D1", 4], "dnp": true }),
+            json!({ "references": "D1", "dnp": true }),
+        ] {
+            refusal(&set_attributes(&path, args.clone()).await);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                MIRROR_SHEET,
+                "a refused call changed the file: {args}"
+            );
+        }
+    }
+}
+
+/// The single-parse item index must be the block-by-block index, exactly, on
+/// every schematic shape the fixtures cover — and must fall back rather than
+/// guess when the tree and the blocks do not line up.
+#[cfg(test)]
+mod indexed_items_equivalence_tests {
+    use super::*;
+
+    fn fixtures() -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut stack =
+            vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "kicad_sch") {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn as_pairs(
+        index: Result<BTreeMap<String, IndexedSchematicItem>, ComponentDeleteTargetError>,
+    ) -> Option<Vec<(String, String, String)>> {
+        index.ok().map(|items| {
+            items
+                .into_iter()
+                .map(|(uuid, item)| (uuid, item.kind, item.source))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn the_tree_backed_index_equals_the_block_by_block_index() {
+        let fixtures = fixtures();
+        assert!(
+            fixtures.len() > 20,
+            "expected the schematic fixtures, found {}",
+            fixtures.len()
+        );
+        let mut indexed_items = 0usize;
+        for path in fixtures {
+            let content = std::fs::read_to_string(&path).unwrap();
+            let Ok(tree) = parse_sexp(&content) else {
+                continue;
+            };
+            let slow = as_pairs(indexed_uuid_items(&path, &content));
+            let fast = as_pairs(indexed_uuid_items_from_tree(&path, &content, &tree));
+            assert_eq!(fast, slow, "indexes differ for {}", path.display());
+            indexed_items += fast.map_or(0, |items| items.len());
+        }
+        assert!(
+            indexed_items > 100,
+            "the comparison covered only {indexed_items} items"
+        );
+    }
+
+    #[test]
+    fn a_tree_that_does_not_match_the_text_falls_back() {
+        let content =
+            "(kicad_sch\n\t(uuid \"root\")\n\t(wire (pts (xy 0 0) (xy 1 0)) (uuid \"w1\"))\n)\n";
+        let other = parse_sexp("(kicad_sch (junction (at 0 0) (uuid \"j9\")))").unwrap();
+        let path = std::path::Path::new("sheet.kicad_sch");
+        // Given a tree parsed from different text, the answer must still be
+        // the text's own index.
+        assert_eq!(
+            as_pairs(indexed_uuid_items_from_tree(path, content, &other)),
+            as_pairs(indexed_uuid_items(path, content))
+        );
     }
 }
