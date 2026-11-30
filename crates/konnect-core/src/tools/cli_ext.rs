@@ -495,6 +495,205 @@ pub(crate) fn netlist_flags_from(args: &Value) -> Result<Vec<String>, CallToolRe
     .variant_flags())
 }
 
+// ─── Schematic DXF / PostScript plots ────────────────────────────────────────
+
+/// The `sch export` plot formats [`export_schematic_plot`] offers. HPGL is
+/// absent on purpose: kicad-cli 10.0.7 still lists `sch export hpgl`, but
+/// running it prints "Plotting to HPGL is no longer supported as of KiCad
+/// 10.0." and exits 1, whatever the options.
+pub(crate) const SCHEMATIC_PLOT_FORMATS: &[&str] = &["dxf", "ps"];
+
+/// Extra `sch export dxf` / `sch export ps` flags. `--no-background-color`
+/// exists only for PostScript, so asking for it with DXF is refused rather
+/// than dropped.
+pub(crate) fn schematic_plot_export_flags_from(
+    args: &Value,
+    format: &str,
+) -> Result<Vec<String>, CallToolResult> {
+    let mut out = Vec::new();
+    push_flag(
+        &mut out,
+        flag(args, "black_and_white")?,
+        "--black-and-white",
+    );
+    push_value(&mut out, "--theme", text(args, "theme")?);
+    push_value(&mut out, "--default-font", text(args, "default_font")?);
+    push_flag(
+        &mut out,
+        flag(args, "exclude_drawing_sheet")?,
+        "--exclude-drawing-sheet",
+    );
+    push_flag(&mut out, flag(args, "draw_hop_over")?, "--draw-hop-over");
+    if flag(args, "no_background_color")? {
+        if format != "ps" {
+            return Err(invalid(
+                "no_background_color",
+                "is only available for the PostScript format (kicad-cli's DXF export has no background)",
+            ));
+        }
+        out.push("--no-background-color".to_string());
+    }
+    if let Some(sheet) = existing_file(args, "drawing_sheet")? {
+        out.push("--drawing-sheet".to_string());
+        out.push(sheet);
+    }
+    // Only "every sheet" or "the root sheet" is offered. Measured on kicad-cli
+    // 10.0.7: for DXF and PostScript (as for SVG) any `--pages` list — "2",
+    // "2,4", "9" — plots the root sheet alone, so a page list would silently
+    // plot something other than what was asked for.
+    match args.get("all_sheets") {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => {}
+        // "1" names the root sheet only by KiCad's numbering convention, and
+        // kicad-cli 10.0.7 plots the root whatever the list says. If a later
+        // KiCad honours `--pages`, the root may not be page 1; the plot is
+        // then checked for exactly one, root-named file (see the caller).
+        Some(Value::Bool(false)) => out.extend(["--pages".to_string(), "1".to_string()]),
+        Some(_) => return Err(invalid("all_sheets", "must be a boolean")),
+    }
+    let common = common_options_from(args)?;
+    out.extend(common.define_var_flags());
+    out.extend(common.variant_flags());
+    Ok(out)
+}
+
+/// Whether `bytes` have the structure of a complete file of `format`, as
+/// kicad-cli 10 writes it: a DXF opens a `SECTION` group and ends with the
+/// `EOF` group; a PostScript file starts with the `%!PS-Adobe` magic and ends
+/// with `%%EOF`.
+pub(crate) fn schematic_plot_is_complete(format: &str, bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut groups = text.lines().map(str::trim);
+    match format {
+        "dxf" => {
+            groups.next() == Some("0")
+                && groups.next() == Some("SECTION")
+                && text
+                    .lines()
+                    .map(str::trim)
+                    .rev()
+                    .find(|line| !line.is_empty())
+                    == Some("EOF")
+        }
+        "ps" => {
+            text.starts_with("%!PS-Adobe")
+                && text
+                    .lines()
+                    .map(str::trim)
+                    .rev()
+                    .find(|line| !line.is_empty())
+                    == Some("%%EOF")
+        }
+        _ => false,
+    }
+}
+
+fn schematic_plot_args(
+    format: &str,
+    output_dir: &str,
+    flags: &[String],
+    schematic: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "sch".to_string(),
+        "export".to_string(),
+        format.to_string(),
+        "--output".to_string(),
+        output_dir.to_string(),
+    ];
+    args.extend(flags.iter().cloned());
+    args.push(schematic.to_string());
+    args
+}
+
+/// KiCad 10: `sch export dxf|ps --output <dir> [flags] <input>`. kicad-cli
+/// writes one file per plotted sheet (`<stem>.<ext>` for the root,
+/// `<stem>-<sheet>.<ext>` for the others). Every file must be complete for its
+/// format before any is published; the call fails if kicad-cli wrote none.
+pub async fn export_schematic_plot(
+    cli: &str,
+    format: &str,
+    schematic: &Path,
+    output_dir: &Path,
+    flags: &[String],
+) -> Result<Vec<PathBuf>> {
+    let created = CreatedDir::ensure(output_dir).await?;
+    let result = export_schematic_plot_into(cli, format, schematic, output_dir, flags).await;
+    if result.is_err() {
+        created.remove_if_empty().await;
+    }
+    result
+}
+
+async fn export_schematic_plot_into(
+    cli: &str,
+    format: &str,
+    schematic: &Path,
+    output_dir: &Path,
+    flags: &[String],
+) -> Result<Vec<PathBuf>> {
+    let staging = export_staging_dir(&output_dir.join(format))?;
+    let args = schematic_plot_args(
+        format,
+        staging
+            .path()
+            .to_str()
+            .context("plot output path is not UTF-8")?,
+        flags,
+        schematic.to_str().context("schematic path is not UTF-8")?,
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_cli(cli, &args, LONG_TIMEOUT).await?;
+
+    let mut files = Vec::new();
+    let mut entries = tokio::fs::read_dir(staging.path()).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) == Some(format) {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        anyhow::bail!(
+            "schematic {format} export reported success but kicad-cli wrote no file (do the requested pages exist?)"
+        );
+    }
+    // Root sheet only: exactly the root's file, `<stem>.<ext>`, must result.
+    if flags
+        .windows(2)
+        .any(|pair| pair[0] == "--pages" && pair[1] == "1")
+    {
+        let root = format!(
+            "{}.{format}",
+            schematic
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default()
+        );
+        let names = files
+            .iter()
+            .filter_map(|file| file.file_name()?.to_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        if names != [root.clone()] {
+            anyhow::bail!(
+                "asked for the root sheet only ({root}) but kicad-cli wrote {}; nothing was \
+                 published",
+                names.join(", ")
+            );
+        }
+    }
+    for file in &files {
+        let bytes = tokio::fs::read(file).await?;
+        if !schematic_plot_is_complete(format, &bytes) {
+            anyhow::bail!(
+                "kicad-cli wrote {} but it is not a complete {format} file; nothing was published",
+                file.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+    }
+    publish_verified_files(&files, output_dir, &format!("schematic {format}")).await
+}
+
 // ─── 3-D model export ────────────────────────────────────────────────────────
 
 /// kicad-cli subcommand for a 3-D format name, or `None` when unsupported.
@@ -1768,5 +1967,79 @@ mod tests {
                 "--exclude-drawing-sheet"
             ]
         );
+    }
+
+    #[test]
+    fn schematic_plot_flags_map_one_to_one() {
+        let flags = schematic_plot_export_flags_from(
+            &json!({
+                "black_and_white": true, "theme": "classic", "default_font": "KiCad Font",
+                "exclude_drawing_sheet": true, "draw_hop_over": true,
+                "no_background_color": true, "all_sheets": false,
+                "variables": [{ "name": "REV", "value": "B" }], "variant": "Lite"
+            }),
+            "ps",
+        )
+        .unwrap();
+        assert_eq!(
+            flags,
+            vec![
+                "--black-and-white",
+                "--theme",
+                "classic",
+                "--default-font",
+                "KiCad Font",
+                "--exclude-drawing-sheet",
+                "--draw-hop-over",
+                "--no-background-color",
+                "--pages",
+                "1",
+                "--define-var",
+                "REV=B",
+                "--variant",
+                "Lite"
+            ]
+        );
+        assert!(schematic_plot_export_flags_from(&json!({}), "dxf")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn schematic_plot_refuses_what_its_format_cannot_do() {
+        let refusal = err_field(schematic_plot_export_flags_from(
+            &json!({ "no_background_color": true }),
+            "dxf",
+        ));
+        assert!(refusal.contains("no_background_color"), "{refusal}");
+        let refusal = err_field(schematic_plot_export_flags_from(
+            &json!({ "all_sheets": "no" }),
+            "ps",
+        ));
+        assert!(refusal.contains("all_sheets"), "{refusal}");
+        assert!(
+            schematic_plot_export_flags_from(&json!({ "all_sheets": true }), "ps")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!SCHEMATIC_PLOT_FORMATS.contains(&"hpgl"));
+    }
+
+    #[test]
+    fn schematic_plot_completeness_follows_each_format() {
+        let dxf = b"  0\nSECTION\n  2\nHEADER\n  0\nENDSEC\n  0\nEOF\n";
+        assert!(schematic_plot_is_complete("dxf", dxf));
+        assert!(!schematic_plot_is_complete(
+            "dxf",
+            b"  0\nSECTION\n  2\nHEADER\n"
+        ));
+        assert!(!schematic_plot_is_complete("ps", dxf));
+        let ps = b"%!PS-Adobe-3.0\n%%Pages: 1\nshowpage\n%%EOF\n";
+        assert!(schematic_plot_is_complete("ps", ps));
+        assert!(!schematic_plot_is_complete(
+            "ps",
+            b"%!PS-Adobe-3.0\nshowpage\n"
+        ));
+        assert!(!schematic_plot_is_complete("dxf", ps));
     }
 }

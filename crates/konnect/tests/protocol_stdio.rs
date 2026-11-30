@@ -382,16 +382,14 @@ fn load_toolset_batch_form_loads_all_and_notifies_once() {
     let body = McpProcess::tool_body(&r);
     // sch_components (20) + sch_wiring (20).
     assert_eq!(body["tools_added"].as_u64(), Some(40));
-    // tools items are {name, description} objects, matching the legacy
-    // single-name result shape -- not bare name strings.
+    // tools items are {name} objects, the shape of the single-name result --
+    // not bare name strings. Descriptions arrive through tools/list, so they
+    // are not repeated unless include_descriptions asks for them.
     let tools = body["tools"].as_array().expect("tools array");
     assert!(!tools.is_empty());
     for t in tools {
         assert!(t.get("name").and_then(Value::as_str).is_some(), "{t:#?}");
-        assert!(
-            t.get("description").and_then(Value::as_str).is_some(),
-            "{t:#?}"
-        );
+        assert!(t.get("description").is_none(), "{t:#?}");
     }
 
     let notification_count = lines

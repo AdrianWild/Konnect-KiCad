@@ -58,11 +58,15 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "save_project",
-            "Save the currently open PCB board file via KiCAD IPC. \
-             Requires KiCAD to be running with IPC enabled.",
+            "Save a PCB open in KiCad to its file, via KiCad IPC. Pass 'board' to save that \
+             exact board, in whichever running KiCad holds it; without it, the board open in \
+             the KiCad Konnect is connected to is saved and named in the reply. Requires KiCad \
+             running with IPC enabled.",
             json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "board": { "type": "string", "description": "The .kicad_pcb to save (recommended)" }
+                },
                 "required": []
             }),
             |args, ctx| async move { handle_save_project(args, ctx).await }
@@ -412,12 +416,39 @@ fn unanswered_message(ping: &konnect_ipc::PingOutcome) -> &'static str {
 }
 
 async fn handle_save_project(
-    _args: &serde_json::Value,
+    args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let ipc = konnect_ipc::KiCadIpcClient::new(&ctx.config.ipc_address);
-    ipc.save_board()?;
-    Ok(CallToolResult::text("Board saved successfully."))
+    if let Some(board) = args.get("board").and_then(serde_json::Value::as_str) {
+        let board = std::path::PathBuf::from(board);
+        return Ok(
+            match crate::tools::with_board_ipc_classified(ctx, &board, |client, document| {
+                client.save_board_in(document)
+            })
+            .await?
+            {
+                Ok(()) => CallToolResult::json(&serde_json::json!({
+                    "saved": board,
+                    "success": true
+                })),
+                Err(failure) => {
+                    CallToolResult::error(crate::tools::live_board_failure_text(failure.message()))
+                }
+            },
+        );
+    }
+    let saved = crate::tools::with_ipc(ctx.config.ipc_address.clone(), |client| {
+        client.save_open_board()
+    })
+    .await?;
+    Ok(match saved {
+        Ok(name) => CallToolResult::json(&serde_json::json!({
+            "saved": name,
+            "success": true,
+            "note": "No board was named, so the board open in the connected KiCad was saved"
+        })),
+        Err(message) => CallToolResult::error(crate::tools::live_board_failure_text(&message)),
+    })
 }
 
 async fn handle_get_project_info(

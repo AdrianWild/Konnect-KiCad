@@ -24,6 +24,6 @@ pub use transaction::{
     TransactionTargetStatus,
 };
 pub use writer::{
-    apply_edits, read_consistent, transact_atomic, write_atomic, write_atomic_if_unchanged,
-    write_new_atomic, SexpEdit,
+    acquire_named_lock, acquire_named_lock_within, apply_edits, prune_stale_locks, read_consistent,
+    transact_atomic, write_atomic, write_atomic_if_unchanged, write_new_atomic, SexpEdit,
 };

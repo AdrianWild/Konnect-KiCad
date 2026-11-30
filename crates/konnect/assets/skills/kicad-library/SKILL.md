@@ -385,6 +385,18 @@ set_footprint_models(
 
 ---
 
+## Editing Existing Parts
+
+- Symbol pins: `add_symbol_pin`, `edit_symbol_pin`, `delete_symbol_pin`. On a
+  multi-unit or De Morgan symbol, give `unit` and `body_style`; an ambiguous
+  pin number is refused with the candidates listed.
+- Symbol body graphics: call `list_symbol_graphics` first, then
+  `add_symbol_graphic` or `delete_symbol_graphic` with the unit, body style,
+  index and type it reported.
+- Chamfered and custom pads: `add_footprint_pad` / `edit_footprint_pad` with
+  the chamfered-rectangle shape (and its corners) or the custom shape (and its
+  polygon primitives); the tool schemas give the exact values.
+
 ## Library Registration
 
 ### Register a Symbol Library

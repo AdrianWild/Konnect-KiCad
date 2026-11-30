@@ -152,7 +152,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "batch_delete",
             "Delete multiple schematic items (wires, labels, junctions, components) by UUID \
-             or component reference designator — single file write.",
+             or component reference designator — single file write. Replies with counts and \
+             any failures; 'verbose' also lists every affected UUID.",
             json!({
                 "type": "object",
                 "properties": {
@@ -166,7 +167,8 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "array",
                         "description": "Component reference designators to delete",
                         "items": { "type": "string" }
-                    }
+                    },
+                    "verbose": verbose_property()
                 },
                 "required": ["schematic"]
             }),
@@ -236,7 +238,8 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "batch_delete_schematic_components",
-            "Delete multiple components by reference designator in a single atomic file write.",
+            "Delete multiple components by reference designator in a single atomic file write. \
+             Replies with counts and any failures; 'verbose' also lists every affected UUID.",
             json!({
                 "type": "object",
                 "properties": {
@@ -245,7 +248,8 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "array",
                         "description": "Reference designators to delete",
                         "items": { "type": "string" }
-                    }
+                    },
+                    "verbose": verbose_property()
                 },
                 "required": ["schematic", "references"]
             }),
@@ -1301,6 +1305,19 @@ async fn handle_structural_batch_delete(
     allow_uuids: bool,
 ) -> anyhow::Result<CallToolResult> {
     let sch_path = get_path(args, "schematic")?;
+    let verbose = match args.get("verbose") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(verbose)) => *verbose,
+        Some(_) => {
+            return Ok(CallToolResult::error_kind(
+                crate::mcp::error::ToolErrorKind::InvalidArgument {
+                    field: "verbose".to_string(),
+                    reason: "must be true or false".to_string(),
+                },
+                "verbose must be true or false; nothing was deleted",
+            ))
+        }
+    };
     let refs = match args["references"].as_array() {
         Some(a) => a.clone(),
         None if allow_uuids => Vec::new(),
@@ -1442,32 +1459,49 @@ async fn handle_structural_batch_delete(
         .iter()
         .map(|reference| {
             let unit_uuids = &outcome.units_by_reference[reference];
-            json!({
+            let mut component = json!({
                 "reference": reference,
-                "deleted_units": unit_uuids.len(),
-                "deleted_unit_uuids": unit_uuids
-            })
+                "deleted_units": unit_uuids.len()
+            });
+            if verbose {
+                component["deleted_unit_uuids"] = json!(unit_uuids);
+            }
+            component
         })
         .collect::<Vec<_>>();
-    let deleted = deleted_references
-        .iter()
-        .cloned()
-        .chain(deleted_items.iter().cloned())
-        .collect::<Vec<_>>();
 
-    Ok(CallToolResult::json(&json!({
-        "deleted_count": deleted.len(),
-        "deleted": deleted,
+    // Counts by default. A bulk delete of hundreds of wires used to echo every
+    // UUID back (twice, once in `deleted` and once in `deleted_item_uuids`),
+    // which costs the caller far more context than the request itself. The
+    // caller already holds the UUIDs it sent; `errors` names any that failed.
+    let mut response = json!({
+        "deleted_count": deleted_references.len() + deleted_items.len(),
+        "deleted_references": deleted_references,
         "deleted_components": deleted_components,
-        "deleted_item_uuids": deleted_items,
+        "deleted_item_count": deleted_items.len(),
         "removed_no_connects_count": outcome.marker_uuids.len(),
-        "removed_no_connect_uuids": outcome.marker_uuids,
         "junctions_added_count": outcome.added_junctions.len(),
-        "junctions_added_uuids": outcome.added_junctions,
         "junctions_pruned_count": outcome.pruned_junctions.len(),
-        "junctions_pruned_uuids": outcome.pruned_junctions,
         "errors": errors
-    })))
+    });
+    if verbose {
+        response["deleted_item_uuids"] = json!(deleted_items);
+        response["removed_no_connect_uuids"] = json!(outcome.marker_uuids);
+        response["junctions_added_uuids"] = json!(outcome.added_junctions);
+        response["junctions_pruned_uuids"] = json!(outcome.pruned_junctions);
+    }
+    Ok(CallToolResult::json(&response))
+}
+
+/// Shared `verbose` schema property for the bulk deletes.
+fn verbose_property() -> serde_json::Value {
+    json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Also list the UUID of every deleted item, unit, removed no-connect and \
+                        added or pruned junction. Off by default: the reply gives counts and \
+                        names only failures."
+    })
 }
 
 async fn handle_connect_passthrough(
@@ -2089,7 +2123,7 @@ mod connectivity_safe_batch_delete_tests {
             let response = body(&result);
 
             assert_eq!(response["deleted_count"], 1);
-            assert_eq!(response["deleted"], json!(["U1"]));
+            assert_eq!(response["deleted_references"], json!(["U1"]));
             assert_eq!(response["deleted_components"][0]["deleted_units"], 3);
             assert_eq!(response["errors"], json!(["Component 'MISSING' not found"]));
             let after = konnect_sexp::schematic::read_schematic(&path).unwrap().1;
@@ -2120,9 +2154,45 @@ mod connectivity_safe_batch_delete_tests {
         .unwrap();
         let response = body(&result);
 
-        assert_eq!(response["deleted"], json!(["U1"]));
+        assert_eq!(response["deleted_references"], json!(["U1"]));
         assert_eq!(response["deleted_components"][0]["deleted_units"], 3);
-        assert_eq!(response["deleted_item_uuids"], json!([]));
+        assert_eq!(response["deleted_item_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn the_reply_carries_counts_unless_verbose_is_asked_for() {
+        for verbose in [false, true] {
+            let (_directory, path) = fixture(CONNECTIVITY);
+            let result = handle_batch_delete(
+                &json!({ "schematic": path, "references": ["R1", "R3"], "verbose": verbose }),
+                &context(),
+            )
+            .await
+            .unwrap();
+            let response = body(&result);
+
+            assert_eq!(response["deleted_count"], 2);
+            assert_eq!(response["removed_no_connects_count"], 1);
+            assert_eq!(response["junctions_pruned_count"], 1);
+            for list in [
+                "deleted_item_uuids",
+                "removed_no_connect_uuids",
+                "junctions_added_uuids",
+                "junctions_pruned_uuids",
+            ] {
+                assert_eq!(response.get(list).is_some(), verbose, "{list}: {response}");
+            }
+            assert_eq!(
+                response["deleted_components"][0]
+                    .get("deleted_unit_uuids")
+                    .is_some(),
+                verbose
+            );
+            assert!(
+                response.get("deleted").is_none(),
+                "the duplicate list is gone"
+            );
+        }
     }
 
     #[tokio::test]

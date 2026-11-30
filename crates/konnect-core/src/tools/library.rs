@@ -151,7 +151,17 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_footprint_pad",
-            "Edit the size, shape, position, drill, or zone connection of a pad in an existing .kicad_mod footprint file.",
+            "Edit the size, shape, position, drill, or zone connection of a pad in an existing \
+             .kicad_mod footprint file. Shapes include KiCad's chamfered rectangle \
+             (`chamfer_ratio`, `chamfer_corners`, optionally `roundrect_rratio` for the uncut \
+             corners) and the custom pad (`anchor_shape`, `custom_clearance`, `primitives`); \
+             on a pad that already has that shape these arguments change it in place without \
+             `shape`. Refused, before anything is written: chamfer arguments on a pad that \
+             does not become or is not a chamfered rectangle, custom arguments on a pad that \
+             does not become or is not custom, turning a pad into a chamfered rectangle \
+             without corners or into a custom pad without polygons, `roundrect_rratio` on a \
+             pad that is not rounded or chamfered, a round anchor that is not square. The \
+             edited pads' shapes are answered as read back from the saved file.",
             json!({
                 "type": "object",
                 "properties": {
@@ -165,9 +175,15 @@ pub fn tools() -> Vec<ToolDef> {
                     "height": { "type": "number", "description": "New pad height in mm (optional)" },
                     "shape": {
                         "type": "string",
-                        "enum": ["circle", "rect", "oval", "roundrect"],
-                        "description": "New standard pad shape (optional). roundrect gets a valid default corner ratio when needed."
+                        "enum": ["circle", "rect", "oval", "roundrect", "chamfered_rect", "custom"],
+                        "description": "New pad shape (optional). roundrect gets a valid default corner ratio when needed. chamfered_rect needs chamfer_corners unless the pad is already chamfered; custom needs primitives unless the pad is already custom."
                     },
+                    "roundrect_rratio": { "type": "number", "minimum": 0, "maximum": 0.5, "description": "Corner radius ratio of a roundrect pad, or of the corners a chamfered_rect leaves uncut (0 = square; the default when a pad becomes chamfered)" },
+                    "chamfer_ratio": { "type": "number", "minimum": 0, "maximum": 0.5, "description": "Chamfered rectangle only: chamfer size as a fraction of the shorter side (default 0.2 when a pad becomes chamfered)" },
+                    "chamfer_corners": crate::tools::library_edit::chamfer_corners_schema("Chamfered rectangle only: the corners to cut, replacing the current set"),
+                    "anchor_shape": { "type": "string", "enum": ["rect", "circle"], "description": "Custom pad only: the anchor the polygons are merged with (default: the current anchor, else rect)" },
+                    "custom_clearance": { "type": "string", "enum": ["outline", "convexhull"], "description": "Custom pad only: clearance follows the outline or the convex hull (default: current, else outline)" },
+                    "primitives": crate::tools::library_edit::primitives_schema("Custom pad only: filled polygons replacing the pad's current ones, in mm relative to the pad position and unrotated"),
                     "drill": { "type": "number", "description": "New drill diameter in mm (optional)" },
                     "zone_connect": {
                         "type": "string",
@@ -976,14 +992,19 @@ async fn handle_edit_footprint_pad(
     let shape = match args.get("shape") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => match value.as_str() {
-            Some(shape) if matches!(shape, "circle" | "rect" | "oval" | "roundrect") => {
+            Some(shape)
+                if matches!(
+                    shape,
+                    "circle" | "rect" | "oval" | "roundrect" | "chamfered_rect" | "custom"
+                ) =>
+            {
                 Some(shape)
             }
             Some(shape) => {
                 return Ok(invalid_library_argument(
                     "shape",
                     format!(
-                        "unsupported standard shape '{shape}'; expected circle, rect, oval, or roundrect"
+                        "unsupported shape '{shape}'; expected circle, rect, oval, roundrect, chamfered_rect, or custom"
                     ),
                 ))
             }
@@ -995,6 +1016,31 @@ async fn handle_edit_footprint_pad(
             }
         },
     };
+    let shape_args = match crate::tools::library_edit::pad_shape_args(args) {
+        Ok(parsed) => parsed,
+        Err((field, reason)) => return Ok(invalid_library_argument(field, reason)),
+    };
+    if let Some(shape) = shape {
+        if shape_args.has_chamfer() && shape != "chamfered_rect" {
+            return Ok(invalid_library_argument(
+                shape_args.first_chamfer_field(),
+                format!("applies only to shape 'chamfered_rect', not '{shape}'"),
+            ));
+        }
+        if shape_args.has_custom() && shape != "custom" {
+            return Ok(invalid_library_argument(
+                shape_args.first_custom_field(),
+                format!("applies only to shape 'custom', not '{shape}'"),
+            ));
+        }
+        if shape_args.roundrect_rratio.is_some() && !matches!(shape, "roundrect" | "chamfered_rect")
+        {
+            return Ok(invalid_library_argument(
+                "roundrect_rratio",
+                format!("applies only to shapes 'roundrect' and 'chamfered_rect', not '{shape}'"),
+            ));
+        }
+    }
     // Omission leaves the pad as it is; null is not a value the schema accepts, so it is refused here too.
     let zone_connect = match args.get("zone_connect") {
         None => None,
@@ -1039,6 +1085,13 @@ async fn handle_edit_footprint_pad(
     let mut edits = Vec::new();
     let mut matched_count = 0usize;
     let mut observed_zone_connects = Vec::new();
+    // Edited pads by their position among the footprint's pads, which an
+    // edit never changes, so they can be found again in the saved file.
+    let mut edited_ordinals = Vec::new();
+    let mut pad_ordinal = 0usize;
+    // chamfered_rect and custom are written by `set_pad_shape_children`; the
+    // block editor handles the standard shapes.
+    let standard_shape = shape.filter(|shape| !matches!(*shape, "chamfered_rect" | "custom"));
     for (start, end) in find_direct_child_blocks(&content, "footprint") {
         let block = &content[start..end];
         let Ok(node) = parse_sexp(block) else {
@@ -1047,21 +1100,44 @@ async fn handle_edit_footprint_pad(
                 "footprint contains a malformed direct child",
             ));
         };
-        if node.head() != Some("pad") || node.get(1).and_then(SexpNode::as_str) != Some(pad_number)
-        {
+        if node.head() != Some("pad") {
+            continue;
+        }
+        pad_ordinal += 1;
+        if node.get(1).and_then(SexpNode::as_str) != Some(pad_number) {
             continue;
         }
 
         matched_count += 1;
-        let mut edited = match edit_footprint_pad_block(block, args, new_number, shape) {
+        edited_ordinals.push(pad_ordinal);
+        let mut edited = match edit_footprint_pad_block(block, args, new_number, standard_shape) {
             Ok(edited) => edited,
             Err(reason) => return Ok(invalid_library_argument("shape", reason)),
+        };
+        edited = match set_pad_shape_children(edited, pad_number, shape, &shape_args) {
+            Ok(edited) => edited,
+            Err((field, reason)) => return Ok(invalid_library_argument(field, reason)),
         };
         if let Some(zone_connect) = zone_connect {
             edited = set_pad_zone_connect(edited, zone_connect);
             observed_zone_connects.push(
                 PadZoneConnect::of_pad(&edited).map_or("unrecognized", PadZoneConnect::as_str),
             );
+        }
+        // Whatever changed (a width alone, say), a custom pad's round anchor
+        // must stay round: KiCad cannot draw a circle of unequal sides.
+        if !round_anchor_is_square(&edited) {
+            return Ok(invalid_library_argument(
+                "anchor_shape",
+                format!(
+                    "pad '{pad_number}' has a circular anchor, which needs equal width and \
+                     height; change both, or make the anchor 'rect'"
+                ),
+            ));
+        }
+        if block.contains("\r\n") {
+            // Keep a CRLF file CRLF: new children are built with `\n`.
+            edited = edited.replace("\r\n", "\n").replace('\n', "\r\n");
         }
         edits.push(SexpEdit::replace(start, end, edited));
         if !match_all {
@@ -1077,6 +1153,9 @@ async fn handle_edit_footprint_pad(
     }
 
     let new_content = apply_edits(content.clone(), edits);
+    parse_sexp(&new_content).map_err(|error| {
+        anyhow::anyhow!("refusing to write: footprint would not parse ({error})")
+    })?;
     write_atomic_if_unchanged(&path, &content, &new_content)?;
 
     let mut response = json!({
@@ -1086,6 +1165,38 @@ async fn handle_edit_footprint_pad(
         "matched_count": matched_count,
         "updated_count": matched_count
     });
+    // The edited pads' shapes as saved, found again by position.
+    let saved = std::fs::read_to_string(&path)?;
+    let mut pads = Vec::new();
+    let mut ordinal = 0usize;
+    for (start, end) in find_direct_child_blocks(&saved, "footprint") {
+        let Ok(node) = parse_sexp(&saved[start..end]) else {
+            continue;
+        };
+        if node.head() != Some("pad") {
+            continue;
+        }
+        ordinal += 1;
+        if !edited_ordinals.contains(&ordinal) {
+            continue;
+        }
+        let report = crate::tools::library_edit::pad_shape_report(&node);
+        if let Some(shape) = shape {
+            anyhow::ensure!(
+                report["shape"] == json!(shape),
+                "pad '{pad_number}' reads back as shape {} from {}, not {shape}",
+                report["shape"],
+                path.display()
+            );
+        }
+        pads.push(report);
+    }
+    anyhow::ensure!(
+        pads.len() == edited_ordinals.len(),
+        "an edited pad is missing from {} after the write",
+        path.display()
+    );
+    response["pads"] = json!(pads);
     // Read off the pads as written, not echoed from the request.
     observed_zone_connects.dedup();
     match observed_zone_connects.as_slice() {
@@ -1244,6 +1355,29 @@ fn set_pad_zone_connect(pad_block: String, zone_connect: PadZoneConnect) -> Stri
     apply_edits(pad_block, edits)
 }
 
+/// A custom pad with a circular anchor has equal width and height; any other
+/// pad passes.
+fn round_anchor_is_square(pad_block: &str) -> bool {
+    let Ok(node) = parse_sexp(pad_block) else {
+        return true;
+    };
+    let circle_anchor = node
+        .find("options")
+        .and_then(|options| options.find_str("anchor"))
+        == Some("circle");
+    if node.get(3).and_then(SexpNode::as_str) != Some("custom") || !circle_anchor {
+        return true;
+    }
+    let size = node.find("size");
+    match (
+        size.and_then(|s| s.get_f64(1)),
+        size.and_then(|s| s.get_f64(2)),
+    ) {
+        (Some(w), Some(h)) => (w - h).abs() <= 1e-9,
+        _ => false,
+    }
+}
+
 fn invalid_library_argument(field: &str, reason: impl Into<String>) -> CallToolResult {
     let reason = reason.into();
     CallToolResult::error_kind(
@@ -1317,6 +1451,296 @@ fn has_direct_pad_child(pad_block: &str, head: &str) -> bool {
         .into_iter()
         .filter_map(|(start, end)| parse_sexp(&pad_block[start..end]).ok())
         .any(|child| child.head() == Some(head))
+}
+
+/// The separator a pad block puts before its children: a newline and the
+/// children's indentation on a multi-line pad, a space on a one-line pad.
+fn pad_child_separator(pad_block: &str) -> String {
+    match find_direct_child_blocks(pad_block, "pad").first() {
+        Some(&(start, _)) => {
+            pad_block[leading_whitespace_start(pad_block, start)..start].to_string()
+        }
+        None => " ".to_string(),
+    }
+}
+
+/// Write the chamfer or custom-shape children `shape_args` and `shape` ask
+/// for into one pad block, refusing arguments the pad's shape cannot take.
+///
+/// A chamfered rectangle is KiCad's `roundrect` with `(chamfer_ratio …)` and
+/// `(chamfer corners…)`; a custom pad carries `(options (clearance …) (anchor
+/// …))` and `(primitives …)`. Values not given keep what the pad has, so a
+/// chamfered or custom pad can be adjusted without restating its shape.
+fn set_pad_shape_children(
+    pad_block: String,
+    pad_number: &str,
+    shape: Option<&str>,
+    shape_args: &crate::tools::library_edit::PadShapeArgs,
+) -> Result<String, (&'static str, String)> {
+    use crate::tools::library_edit::{chamfer_children, custom_children};
+
+    let node = parse_sexp(&pad_block)
+        .map_err(|error| ("pad_number", format!("pad does not parse: {error}")))?;
+    let token = node
+        .get(3)
+        .and_then(SexpNode::as_str)
+        .unwrap_or("")
+        .to_string();
+    let corners: Vec<String> = node
+        .find("chamfer")
+        .and_then(SexpNode::children)
+        .map(|c| {
+            c.iter()
+                .skip(1)
+                .filter_map(SexpNode::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_chamfered = token == "roundrect" && !corners.is_empty();
+    let is_custom = token == "custom";
+    let target = match shape {
+        Some(shape) => shape.to_string(),
+        None if is_chamfered => "chamfered_rect".to_string(),
+        None => token.clone(),
+    };
+    if shape.is_none() {
+        if shape_args.has_chamfer() && !is_chamfered {
+            return Err((
+                shape_args.first_chamfer_field(),
+                format!("pad '{pad_number}' is a {token} pad, not a chamfered rectangle; set shape 'chamfered_rect'"),
+            ));
+        }
+        if shape_args.has_custom() && !is_custom {
+            return Err((
+                shape_args.first_custom_field(),
+                format!(
+                    "pad '{pad_number}' is a {token} pad, not a custom one; set shape 'custom'"
+                ),
+            ));
+        }
+        if shape_args.roundrect_rratio.is_some() && token != "roundrect" {
+            return Err((
+                "roundrect_rratio",
+                format!("pad '{pad_number}' is a {token} pad, neither rounded nor chamfered"),
+            ));
+        }
+    }
+    let rewrites_chamfer = target == "chamfered_rect"
+        && (shape.is_some() || shape_args.has_chamfer() || shape_args.roundrect_rratio.is_some());
+    let rewrites_custom = target == "custom" && (shape.is_some() || shape_args.has_custom());
+    if !rewrites_chamfer && !rewrites_custom {
+        // A plain roundrect ratio change, or nothing shape-related at all.
+        if let (Some(ratio), "roundrect") = (shape_args.roundrect_rratio, target.as_str()) {
+            return Ok(replace_pad_children(
+                pad_block,
+                &["roundrect_rratio"],
+                &[format!("(roundrect_rratio {})", fmt_f64(ratio))],
+                PadChildPlace::AfterLayers,
+            ));
+        }
+        return Ok(pad_block);
+    }
+
+    let separator = pad_child_separator(&pad_block);
+    let mut block = pad_block;
+    let (shape_start, shape_end) = pad_shape_range(&block)
+        .ok_or_else(|| ("shape", "could not locate the pad shape token".to_string()))?;
+    if rewrites_chamfer {
+        let Some(corner_list) = shape_args
+            .chamfer_corners
+            .as_ref()
+            .map(|c| c.iter().map(|c| c.to_string()).collect::<Vec<_>>())
+            .or_else(|| is_chamfered.then(|| corners.clone()))
+        else {
+            return Err((
+                "chamfer_corners",
+                format!("is required to make pad '{pad_number}' a chamfered rectangle: name the corners to cut"),
+            ));
+        };
+        let ratio = shape_args
+            .chamfer_ratio
+            .or_else(|| {
+                is_chamfered
+                    .then(|| node.find_f64("chamfer_ratio"))
+                    .flatten()
+            })
+            .unwrap_or(0.2);
+        let rratio = shape_args
+            .roundrect_rratio
+            .or_else(|| {
+                is_chamfered
+                    .then(|| node.find_f64("roundrect_rratio"))
+                    .flatten()
+            })
+            .unwrap_or(0.0);
+        block.replace_range(shape_start..shape_end, "roundrect");
+        let corner_refs: Vec<&str> = corner_list.iter().map(String::as_str).collect();
+        return Ok(replace_pad_children(
+            block,
+            PAD_SHAPE_CHILDREN,
+            &chamfer_children(rratio, ratio, &corner_refs),
+            PadChildPlace::AfterLayers,
+        ));
+    }
+
+    // Custom.
+    let options = node.find("options");
+    let anchor = shape_args
+        .anchor_shape
+        .map(String::from)
+        .or_else(|| {
+            is_custom
+                .then(|| options.and_then(|o| o.find_str("anchor")).map(String::from))
+                .flatten()
+        })
+        .unwrap_or_else(|| "rect".to_string());
+    let clearance = shape_args
+        .custom_clearance
+        .map(String::from)
+        .or_else(|| {
+            is_custom
+                .then(|| {
+                    options
+                        .and_then(|o| o.find_str("clearance"))
+                        .map(String::from)
+                })
+                .flatten()
+        })
+        .unwrap_or_else(|| "outline".to_string());
+    if anchor == "circle" {
+        let size = node.find("size");
+        let (w, h) = (
+            size.and_then(|s| s.get_f64(1)),
+            size.and_then(|s| s.get_f64(2)),
+        );
+        if w.zip(h).is_none_or(|(w, h)| (w - h).abs() > 1e-9) {
+            return Err(("anchor_shape", format!("a circular anchor needs equal width and height; pad '{pad_number}' is not square")));
+        }
+    }
+    let indent = separator
+        .rsplit('\n')
+        .next()
+        .filter(|_| separator.contains('\n'));
+    let mut children = match &shape_args.primitives {
+        Some(polygons) => custom_children(&anchor, &clearance, polygons, indent),
+        None if is_custom => {
+            // Keep the polygons the pad has; only the options change.
+            let existing = find_direct_child_blocks(&block, "pad")
+                .into_iter()
+                .find(|&(start, end)| {
+                    parse_sexp(&block[start..end]).is_ok_and(|c| c.head() == Some("primitives"))
+                })
+                .map(|(start, end)| block[start..end].to_string());
+            let mut children = custom_children(&anchor, &clearance, &[], indent);
+            children.truncate(1);
+            children.extend(existing);
+            children
+        }
+        None => {
+            return Err((
+                "primitives",
+                format!(
+                "is required to make pad '{pad_number}' a custom pad: give at least one polygon"
+            ),
+            ))
+        }
+    };
+    if children.len() < 2 {
+        children.push("(primitives)".to_string());
+    }
+    block.replace_range(shape_start..shape_end, "custom");
+    Ok(replace_pad_children(
+        block,
+        PAD_SHAPE_CHILDREN,
+        &children,
+        PadChildPlace::BeforeTrailing,
+    ))
+}
+
+/// Children that describe a pad's shape beyond its token and size.
+const PAD_SHAPE_CHILDREN: &[&str] = &[
+    "roundrect_rratio",
+    "chamfer_ratio",
+    "chamfer",
+    "rect_delta",
+    "options",
+    "primitives",
+];
+
+/// Where new pad children go, as KiCad orders them.
+enum PadChildPlace {
+    /// After `(layers …)` and the layer flags that follow it: the place of
+    /// `roundrect_rratio`, `chamfer_ratio` and `chamfer`.
+    AfterLayers,
+    /// Before the children KiCad writes last: the place of `options` and
+    /// `primitives`.
+    BeforeTrailing,
+}
+
+/// `pad_block` with every direct child headed by one of `remove` taken out
+/// and `children` written in at `place`, in the pad's own layout.
+fn replace_pad_children(
+    pad_block: String,
+    remove: &[&str],
+    children: &[String],
+    place: PadChildPlace,
+) -> String {
+    let separator = pad_child_separator(&pad_block);
+    let mut edits = Vec::new();
+    for (start, end) in find_direct_child_blocks(&pad_block, "pad") {
+        if parse_sexp(&pad_block[start..end])
+            .is_ok_and(|c| c.head().is_some_and(|h| remove.contains(&h)))
+        {
+            edits.push(SexpEdit::delete(
+                leading_whitespace_start(&pad_block, start),
+                end,
+            ));
+        }
+    }
+    let block = apply_edits(pad_block, edits);
+    let heads: Vec<(String, usize, usize)> = find_direct_child_blocks(&block, "pad")
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let head = parse_sexp(&block[start..end]).ok()?.head()?.to_string();
+            Some((head, start, end))
+        })
+        .collect();
+    let text: String = children
+        .iter()
+        .map(|child| format!("{separator}{child}"))
+        .collect();
+    let insert_at = match place {
+        PadChildPlace::AfterLayers => heads
+            .iter()
+            .filter(|(head, _, _)| {
+                matches!(
+                    head.as_str(),
+                    "at" | "size"
+                        | "drill"
+                        | "property"
+                        | "layers"
+                        | "remove_unused_layers"
+                        | "keep_end_layers"
+                )
+            })
+            .map(|(_, _, end)| *end)
+            .max(),
+        PadChildPlace::BeforeTrailing => heads
+            .iter()
+            .find(|(head, _, _)| {
+                matches!(
+                    head.as_str(),
+                    "zone_layer_connections" | "padstack" | "teardrops" | "uuid"
+                )
+            })
+            .map(|(_, start, _)| leading_whitespace_start(&block, *start))
+            .or_else(|| heads.last().map(|(_, _, end)| *end)),
+    };
+    let insert_at = insert_at.unwrap_or_else(|| block.rfind(')').unwrap_or(block.len()));
+    let mut block = block;
+    block.insert_str(insert_at, &text);
+    block
 }
 
 fn edit_footprint_pad_block(
@@ -1605,8 +2029,36 @@ fn parse_lib_table(content: &str) -> Vec<serde_json::Value> {
 /// is perfectly normal and is the recommended way to keep a table portable
 /// across machines.
 fn kicad_user_path_vars() -> std::collections::HashMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(super::kicad_config_dir().join("kicad_common.json"))
-    else {
+    // Read once per change of the file, not once per library entry: a search
+    // resolves a couple of hundred library paths, and re-parsing this file for
+    // each was nearly all of `search_symbols`' time once libraries were cached.
+    type Cached = (
+        PathBuf,
+        std::time::SystemTime,
+        u64,
+        std::collections::HashMap<String, String>,
+    );
+    static CACHE: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
+    let path = super::kicad_config_dir().join("kicad_common.json");
+    let stamp = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    if let (Some((modified, len)), Ok(cache)) = (stamp, CACHE.lock()) {
+        if let Some((cached_path, cached_modified, cached_len, vars)) = cache.as_ref() {
+            if *cached_path == path && *cached_modified == modified && *cached_len == len {
+                return vars.clone();
+            }
+        }
+    }
+    let vars = read_kicad_user_path_vars(&path);
+    if let (Some((modified, len)), Ok(mut cache)) = (stamp, CACHE.lock()) {
+        *cache = Some((path, modified, len, vars.clone()));
+    }
+    vars
+}
+
+fn read_kicad_user_path_vars(path: &Path) -> std::collections::HashMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return std::collections::HashMap::new();
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -4744,14 +5196,66 @@ fn resolve_symbol_pins<'a>(root: &'a SexpNode, sym_node: &'a SexpNode) -> Vec<&'
 
 /// Search one library body for top-level symbols whose name contains `query`
 /// (case-insensitive), returning result objects shaped like `search_symbols`.
-fn search_lib_symbols(nickname: &str, content: &str, query: &str) -> Vec<serde_json::Value> {
-    let Ok(names) = top_level_symbol_names(content) else {
-        return Vec::new();
-    };
+/// A library's top-level symbol names, read once and kept until the file
+/// changes (its modification time or size).
+///
+/// `search_symbols` used to read and parse every library KiCad ships on every
+/// call, about 3 s for a rare part. The names are all a search needs, so they
+/// are cached per library file for the life of the server.
+async fn cached_symbol_names(
+    path: &std::path::Path,
+) -> Option<std::sync::Arc<Vec<(String, String)>>> {
+    type Entry = (
+        std::time::SystemTime,
+        u64,
+        std::sync::Arc<Vec<(String, String)>>,
+    );
+    static INDEX: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> =
+        std::sync::Mutex::new(None);
+
+    let metadata = tokio::fs::metadata(path).await.ok()?;
+    let stamp = (metadata.modified().ok()?, metadata.len());
+    if let Some((modified, len, names)) = INDEX
+        .lock()
+        .ok()?
+        .as_ref()
+        .and_then(|index| index.get(path).cloned())
+    {
+        if (modified, len) == stamp {
+            return Some(names);
+        }
+    }
+    let content = tokio::fs::read_to_string(path).await.ok()?;
+    // Each name with its lowercase form, so a search does not redo it.
+    let names = std::sync::Arc::new(
+        top_level_symbol_names(&content)
+            .ok()?
+            .into_iter()
+            .map(|name| {
+                let lower = name.to_lowercase();
+                (name, lower)
+            })
+            .collect::<Vec<_>>(),
+    );
+    if let Ok(mut index) = INDEX.lock() {
+        index
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(path.to_path_buf(), (stamp.0, stamp.1, names.clone()));
+    }
+    Some(names)
+}
+
+/// The search hits among one library's symbol names, each paired with its
+/// lowercase form; `query` is lowercase.
+fn matching_symbols(
+    nickname: &str,
+    names: &[(String, String)],
+    query: &str,
+) -> Vec<serde_json::Value> {
     names
-        .into_iter()
-        .filter(|n| n.to_lowercase().contains(query))
-        .map(|sym_name| {
+        .iter()
+        .filter(|(_, lower)| lower.contains(query))
+        .map(|(sym_name, _)| {
             json!({
                 "library": nickname,
                 "name": sym_name,
@@ -4759,6 +5263,22 @@ fn search_lib_symbols(nickname: &str, content: &str, query: &str) -> Vec<serde_j
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+fn search_lib_symbols(nickname: &str, content: &str, query: &str) -> Vec<serde_json::Value> {
+    top_level_symbol_names(content)
+        .map(|names| {
+            let names = names
+                .into_iter()
+                .map(|name| {
+                    let lower = name.to_lowercase();
+                    (name, lower)
+                })
+                .collect::<Vec<_>>();
+            matching_symbols(nickname, &names, query)
+        })
+        .unwrap_or_default()
 }
 
 async fn handle_list_symbols_in_library(
@@ -4824,10 +5344,10 @@ async fn handle_search_symbols(
         if !lib_path.exists() {
             continue;
         }
-        let Ok(lib_content) = tokio::fs::read_to_string(&lib_path).await else {
+        let Some(names) = cached_symbol_names(&lib_path).await else {
             continue;
         };
-        for hit in search_lib_symbols(&nickname, &lib_content, &query) {
+        for hit in matching_symbols(&nickname, &names, &query) {
             results.push(hit);
             if results.len() >= limit {
                 break 'outer;
@@ -6383,7 +6903,14 @@ mod tests {
         assert_eq!(properties["match_all"]["default"], false);
         assert_eq!(
             properties["shape"]["enum"],
-            json!(["circle", "rect", "oval", "roundrect"])
+            json!([
+                "circle",
+                "rect",
+                "oval",
+                "roundrect",
+                "chamfered_rect",
+                "custom"
+            ])
         );
         assert_eq!(
             properties["zone_connect"]["enum"],
@@ -6430,13 +6957,183 @@ mod tests {
         assert!(taller.contains("(size 2 4.5)"), "{taller}");
     }
 
+    // KiCad 10.0.5 wrote these; provenance in custom_pads_kicad10.README.md.
+    const CUSTOM_PADS: &str =
+        include_str!("../../tests/fixtures/custom_pads_texas_rje0020a_kicad10.kicad_mod");
+
+    async fn edit_pad(path: &Path, extra: serde_json::Value) -> CallToolResult {
+        let mut args = json!({ "footprint_path": path });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        handle_edit_footprint_pad(&args, &test_ctx()).await.unwrap()
+    }
+
+    fn pad_block<'a>(content: &'a str, number: &str) -> &'a str {
+        let (start, end) = footprint_pad_ranges(content)
+            .into_iter()
+            .find(|&(start, end)| {
+                parse_sexp(&content[start..end])
+                    .unwrap()
+                    .get(1)
+                    .and_then(SexpNode::as_str)
+                    == Some(number)
+            })
+            .unwrap();
+        &content[start..end]
+    }
+
+    #[tokio::test]
+    async fn a_pad_becomes_chamfered_and_its_chamfer_changes_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Q.kicad_mod");
+        std::fs::write(&path, CUSTOM_PADS).unwrap();
+
+        let result = edit_pad(
+            &path,
+            json!({ "pad_number": "2", "shape": "chamfered_rect", "chamfer_corners": ["top_right"] }),
+        )
+        .await;
+        assert!(!result.is_error, "{:?}", result.content);
+        let output: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(output["pads"][0]["shape"], "chamfered_rect");
+        assert_eq!(output["pads"][0]["chamfer_ratio"], 0.2);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            pad_block(&saved, "2").replace("\r\n", "\n"),
+            "(pad \"2\" smd roundrect\n\t\t(at -1.4375 -0.45)\n\t\t(size 0.875 0.2)\n\t\t(layers \"F.Cu\" \"F.Mask\" \"F.Paste\")\n\t\t(roundrect_rratio 0)\n\t\t(chamfer_ratio 0.2)\n\t\t(chamfer top_right)\n\t)"
+        );
+
+        // Without `shape`, on a pad that already is chamfered: corners and
+        // ratio change, the rest stays.
+        let result = edit_pad(
+            &path,
+            json!({ "pad_number": "2", "chamfer_corners": ["bottom_left", "top_left"], "roundrect_rratio": 0.1 }),
+        )
+        .await;
+        assert!(!result.is_error, "{:?}", result.content);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let block = pad_block(&saved, "2");
+        assert!(block.contains("(chamfer top_left bottom_left)"), "{block}");
+        assert!(block.contains("(roundrect_rratio 0.1)"), "{block}");
+        assert!(block.contains("(chamfer_ratio 0.2)"), "{block}");
+        assert_eq!(saved.matches("(chamfer ").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_custom_pad_is_reshaped_and_a_pad_becomes_custom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Q.kicad_mod");
+        std::fs::write(&path, CUSTOM_PADS).unwrap();
+
+        // KiCad's own custom pad 1: a new clearance keeps its polygon.
+        let before = pad_block(CUSTOM_PADS, "1").to_string();
+        let result = edit_pad(
+            &path,
+            json!({ "pad_number": "1", "custom_clearance": "convexhull" }),
+        )
+        .await;
+        assert!(!result.is_error, "{:?}", result.content);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            pad_block(&saved, "1"),
+            before.replace("(clearance outline)", "(clearance convexhull)")
+        );
+
+        // A roundrect pad becomes custom with a rectangular anchor.
+        let result = edit_pad(
+            &path,
+            json!({
+                "pad_number": "3", "shape": "custom",
+                "primitives": [{ "points": [{ "x": 0, "y": -0.1 }, { "x": 0.6, "y": -0.1 }, { "x": 0.6, "y": 0.1 }] }]
+            }),
+        )
+        .await;
+        assert!(!result.is_error, "{:?}", result.content);
+        let output: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+        assert_eq!(output["pads"][0]["anchor_shape"], "rect");
+        assert_eq!(output["pads"][0]["primitive_count"], 1);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let block = pad_block(&saved, "3");
+        assert!(block.starts_with("(pad \"3\" smd custom"), "{block}");
+        assert!(!block.contains("roundrect_rratio"), "{block}");
+        parse_sexp(&saved).unwrap();
+
+        // And back to a plain rectangle: the custom children go.
+        let result = edit_pad(&path, json!({ "pad_number": "3", "shape": "rect" })).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let block = pad_block(&saved, "3");
+        assert!(
+            !block.contains("options") && !block.contains("primitives"),
+            "{block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shape_arguments_a_pad_cannot_take_are_refused_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Q.kicad_mod");
+        std::fs::write(&path, CUSTOM_PADS).unwrap();
+        let triangle =
+            json!([{ "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 0 }, { "x": 1, "y": 1 }] }]);
+        for (extra, field) in [
+            (
+                json!({ "pad_number": "2", "chamfer_corners": ["top_left"] }),
+                "chamfer_corners",
+            ),
+            (
+                json!({ "pad_number": "2", "shape": "chamfered_rect" }),
+                "chamfer_corners",
+            ),
+            (
+                json!({ "pad_number": "2", "shape": "oval", "chamfer_ratio": 0.1 }),
+                "chamfer_ratio",
+            ),
+            (
+                json!({ "pad_number": "2", "anchor_shape": "rect" }),
+                "anchor_shape",
+            ),
+            (
+                json!({ "pad_number": "2", "shape": "custom" }),
+                "primitives",
+            ),
+            (
+                json!({ "pad_number": "2", "shape": "rect", "primitives": triangle }),
+                "primitives",
+            ),
+            (
+                json!({ "pad_number": "2", "shape": "custom", "anchor_shape": "circle", "primitives": triangle }),
+                "anchor_shape",
+            ),
+            (
+                json!({ "pad_number": "1", "roundrect_rratio": 0.1 }),
+                "roundrect_rratio",
+            ),
+            (
+                json!({ "pad_number": "2", "shape": "circle", "roundrect_rratio": 0.1 }),
+                "roundrect_rratio",
+            ),
+        ] {
+            let result = edit_pad(&path, extra.clone()).await;
+            assert!(result.is_error, "{extra} was accepted");
+            let output: serde_json::Value = serde_json::from_str(&result_text(&result)).unwrap();
+            assert_eq!(output["error"]["field"], field, "{extra}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                CUSTOM_PADS,
+                "{extra} wrote"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn unsupported_pad_shape_is_rejected_before_reading_or_writing() {
         let result = handle_edit_footprint_pad(
             &json!({
                 "footprint_path": "/does/not/exist.kicad_mod",
                 "pad_number": "1",
-                "shape": "custom"
+                "shape": "trapezoid"
             }),
             &test_ctx(),
         )
@@ -10310,5 +11007,26 @@ mod required_argument_tests {
         assert!(result.is_error);
         assert_eq!(error_field(&result), "units[0].pins[1].name");
         assert!(!path.exists(), "no library may be created on rejection");
+    }
+}
+
+#[cfg(test)]
+mod round_anchor_tests {
+    use super::round_anchor_is_square;
+
+    #[test]
+    fn a_round_anchor_must_stay_square() {
+        let pad = |size: &str, anchor: &str| {
+            format!(
+                "(pad \"1\" smd custom (at 0 0) (size {size}) (layers \"F.Cu\") \
+                 (options (clearance outline) (anchor {anchor})) (primitives))"
+            )
+        };
+        assert!(round_anchor_is_square(&pad("1 1", "circle")));
+        assert!(!round_anchor_is_square(&pad("2 1", "circle")));
+        assert!(round_anchor_is_square(&pad("2 1", "rect")));
+        assert!(round_anchor_is_square(
+            "(pad \"1\" smd rect (at 0 0) (size 2 1) (layers \"F.Cu\"))"
+        ));
     }
 }

@@ -1283,6 +1283,54 @@ mod tests {
         }
     }
 
+    /// KiCad is briefly busy after a commit (zone refill, model reload). A
+    /// request it refused that way was not acted on, so it is asked again.
+    #[tokio::test]
+    async fn a_briefly_busy_kicad_is_asked_again_and_answers() {
+        let (_dir, board) = absent_board();
+        let document = board_document(&board.to_string_lossy());
+        let refused = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = refused.clone();
+        let server = crate::test_support::MockIpcServer::spawn("busy-then-ok", move |request| {
+            let command = request.message.expect("a command");
+            let first_two = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2;
+            let (status, message) = if first_two {
+                (kiapi::common::ApiStatusCode::AsBusy, None)
+            } else if command.type_url.ends_with("GetOpenDocuments") {
+                (
+                    kiapi::common::ApiStatusCode::AsOk,
+                    Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::GetOpenDocumentsResponse {
+                            documents: vec![document.clone()],
+                        },
+                        "kiapi.common.commands.GetOpenDocumentsResponse",
+                    )),
+                )
+            } else {
+                (kiapi::common::ApiStatusCode::AsUnhandled, None)
+            };
+            kiapi::common::ApiResponse {
+                status: Some(kiapi::common::ApiResponseStatus {
+                    status: status as i32,
+                    error_message: "the double is busy".to_string(),
+                }),
+                header: None,
+                message,
+            }
+        });
+        let address = server.address().to_string();
+
+        let documents = tokio::task::spawn_blocking(move || {
+            konnect_ipc::KiCadIpcClient::new(&address).get_open_documents()
+        })
+        .await
+        .unwrap()
+        .expect("the third attempt is answered");
+
+        assert_eq!(documents.len(), 1);
+        assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
     #[tokio::test]
     async fn kicad_refusing_the_read_is_a_handler_error_carrying_its_reason() {
         let (_dir, board) = absent_board();

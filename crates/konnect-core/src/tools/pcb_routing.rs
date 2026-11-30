@@ -39,10 +39,9 @@ macro_rules! ipc {
                 )))
             }
             Err(error) => {
-                return Ok(CallToolResult::error(format!(
-                    "KiCAD must be running with the board loaded (IPC error: {})",
-                    error.message()
-                )))
+                return Ok(CallToolResult::error(
+                    crate::tools::live_board_failure_text(&error.message()),
+                ))
             }
         }
     }};
@@ -238,14 +237,18 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "query_traces",
-            "List trace segments on the board, optionally filtered by net and/or layer. \
-             Each result includes the track's UUID, which delete_trace takes.",
+            "List trace segments on the board open in KiCad, optionally filtered by net \
+             and/or layer. Each result includes the track's UUID, which delete_trace takes. \
+             Returns at most 'limit' tracks (default 100) from 'offset', with the total that \
+             matched and a count per layer; page with offset, or filter by net, for the rest.",
             json!({
                 "type": "object",
                 "properties": {
                     "board":    { "type": "string" },
                     "net_name": { "type": "string", "description": "Filter by net (optional)" },
-                    "layer":    { "type": "string", "description": "Filter by layer (optional)" }
+                    "layer":    { "type": "string", "description": "Filter by layer (optional)" },
+                    "limit":    { "type": "integer", "minimum": 1, "maximum": 5000, "default": 100, "description": "Most tracks to return" },
+                    "offset":   { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many matching tracks first" }
                 },
                 "required": ["board"]
             }),
@@ -1473,10 +1476,9 @@ async fn handle_delete_trace(
     {
         Ok(deleted) => deleted,
         Err(error) => {
-            return Ok(CallToolResult::error(format!(
-                "KiCAD must be running with the board loaded (IPC error: {})",
-                error.message()
-            )))
+            return Ok(CallToolResult::error(
+                crate::tools::live_board_failure_text(error.message()),
+            ))
         }
     };
 
@@ -1637,15 +1639,62 @@ async fn handle_query_traces(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
     let net = args["net_name"].as_str().map(String::from);
     let layer = args["layer"].as_str().map(String::from);
+    let limit = match args.get("limit") {
+        None | Some(serde_json::Value::Null) => 100,
+        Some(value) => match value.as_u64() {
+            Some(limit) if (1..=5000).contains(&limit) => limit as usize,
+            _ => {
+                return Ok(CallToolResult::error_kind(
+                    ToolErrorKind::InvalidArgument {
+                        field: "limit".into(),
+                        reason: "must be 1 to 5000".into(),
+                    },
+                    "limit must be 1 to 5000",
+                ))
+            }
+        },
+    };
+    let offset = match args.get("offset") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(value) => match value.as_u64() {
+            Some(offset) => offset as usize,
+            None => {
+                return Ok(CallToolResult::error_kind(
+                    ToolErrorKind::InvalidArgument {
+                        field: "offset".into(),
+                        reason: "must be 0 or more".into(),
+                    },
+                    "offset must be 0 or more",
+                ))
+            }
+        },
+    };
 
-    let tracks = ipc!(ctx, args, |c| {
-        c.get_tracks(net.as_deref(), layer.as_deref())
-    });
+    // Bound to this exact board, in whichever KiCad holds it.
+    let tracks = match with_board_ipc_classified(ctx, &board, move |client, document| {
+        client.get_tracks_in(document, net.as_deref(), layer.as_deref())
+    })
+    .await?
+    {
+        Ok(tracks) => tracks,
+        Err(error) => {
+            return Ok(CallToolResult::error(
+                crate::tools::live_board_failure_text(error.message()),
+            ))
+        }
+    };
 
+    let mut by_layer = std::collections::BTreeMap::<String, usize>::new();
+    for track in &tracks {
+        *by_layer.entry(track.layer.clone()).or_default() += 1;
+    }
     let items: Vec<serde_json::Value> = tracks
         .iter()
+        .skip(offset)
+        .take(limit)
         .map(|t| {
             json!({
                 "uuid": t.uuid,
@@ -1655,10 +1704,15 @@ async fn handle_query_traces(
             })
         })
         .collect();
-
-    Ok(CallToolResult::json(
-        &json!({ "count": items.len(), "traces": items }),
-    ))
+    let shown = items.len();
+    Ok(CallToolResult::json(&json!({
+        "count": tracks.len(),
+        "by_layer": by_layer,
+        "offset": offset,
+        "returned": shown,
+        "truncated": offset + shown < tracks.len(),
+        "traces": items
+    })))
 }
 
 fn via_json(via: &konnect_ipc::IpcVia) -> serde_json::Value {
@@ -1794,10 +1848,9 @@ async fn handle_delete_via(
     {
         Ok(deleted) => deleted,
         Err(error) => {
-            return Ok(CallToolResult::error(format!(
-                "KiCAD must be running with the board loaded (IPC error: {})",
-                error.message()
-            )))
+            return Ok(CallToolResult::error(
+                crate::tools::live_board_failure_text(error.message()),
+            ))
         }
     };
     let via = match deleted {
@@ -1852,10 +1905,9 @@ pub(super) async fn handle_delete_zone(
     {
         Ok(deleted) => deleted,
         Err(error) => {
-            return Ok(CallToolResult::error(format!(
-                "KiCAD must be running with the board loaded (IPC error: {})",
-                error.message()
-            )))
+            return Ok(CallToolResult::error(
+                crate::tools::live_board_failure_text(error.message()),
+            ))
         }
     };
     let zone = match deleted {

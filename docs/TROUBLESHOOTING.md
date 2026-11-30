@@ -388,6 +388,54 @@ This option is unavailable on KiCad 11 after removal of the legacy SWIG Python
 API. Konnect then uses its Rust exporter unless KiCad gains an equivalent
 supported IPC operation.
 
+## `export_board_dsn` cannot find KiCad's Python
+
+`export_board_dsn` runs KiCad's own DSN exporter through the Python that ships
+with KiCad and carries its `pcbnew` module. Konnect looks for it next to the
+kicad-cli it uses: inside `KiCad.app/Contents/Frameworks/Python.framework` on
+macOS, in KiCad's `bin` directory (`python.exe`) on Windows, and as the system
+`python3` on Linux, where the distribution package installs `pcbnew`. Set
+`KONNECT_KICAD_PYTHON` to the interpreter that can `import pcbnew` if it is
+elsewhere. KiCad 11 removes the `pcbnew` Python module; on KiCad 11 use
+`export_specctra_dsn`.
+
+KiCad prints `assert "traits" failed in Get(): create wxApp before calling
+this` when its Python is used without the editor. It is harmless and Konnect
+filters it out of error messages.
+
+## `import_specctra_session` refuses a session
+
+- *routes net(s) this board does not have*: the board changed after the DSN
+  was exported. Re-export and re-route, or pass `skip_unknown_nets: true` to
+  import the rest; the reply names what was left out.
+- *does not land on this board's pads*: the session was routed for another
+  board, or for a DSN whose coordinates do not match this board. Nothing was
+  imported.
+- *the drill of via padstack(s) … is not in the session*: the DSN was not
+  written by KiCad, which puts the drill into the via's name. Pass
+  `via_drill_mm`.
+
+## More than one KiCad is running
+
+Each KiCad serves its API on its own socket: the first takes
+`/tmp/kicad/api.sock` (on macOS), and a second opened while the first runs
+takes `api-<pid>.sock`. When the KiCad Konnect is configured for does not have
+the requested board open, Konnect asks the others and uses the one that does.
+If the same board is open in two KiCads, Konnect refuses and names both: close
+it in one.
+
+KiCad decides whether `api.sock` is free by its lock file, `api.lock`. If that
+file is deleted while a KiCad is running (a temp-folder cleanup can do it), the
+next KiCad takes `api.sock` over and the first one can no longer be reached by
+anything until it restarts. Restart that KiCad.
+
+## `set_teardrops` refuses an open board
+
+KiCad's API cannot switch teardrops on for pads and vias. Either use Edit >
+Edit Teardrops in KiCad's PCB editor, or save and close the board and run
+`set_teardrops`, which has KiCad build them on a copy and writes the result
+back.
+
 ## A schematic write is blocked by a KiCad editor lock
 
 Konnect refuses to change a `.kicad_sch` file while the sibling
@@ -479,7 +527,7 @@ callable tools, the fix is to make the *first* listing complete:
 ```
 
 in `konnect.toml` in the working directory, or a `settings.json` beside the binary. Every toolset is then loaded at
-startup, so `tools/list` carries all 278 tools from the first call.
+startup, so `tools/list` carries all 295 tools from the first call.
 
 It is off by default because it costs what the router exists to save: roughly
 25K tokens per listing instead of ~2K. Turn it on only if your client needs it.

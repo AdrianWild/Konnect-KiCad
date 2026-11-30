@@ -88,7 +88,7 @@ get_active_toolsets     → See what's currently loaded
 unload_toolset("name")  → Remove a toolset when done
 ```
 
-`load_toolset` also accepts an array of names to load several toolsets in one call, with a single context refresh.
+`load_toolset` also accepts an array of names to load several toolsets in one call, with a single context refresh. Its reply names the tools added; their descriptions arrive in the refreshed tool list, so there is no need to ask for them again.
 
 ### Available Toolsets
 
@@ -96,9 +96,9 @@ unload_toolset("name")  → Remove a toolset when done
 |----------|----------|
 | Project | project |
 | Schematic | sch_components, sch_wiring, sch_bus, sch_analysis, sch_batch, sch_drawing, sch_export, sch_hierarchy |
-| PCB | pcb_board, pcb_components, pcb_routing, pcb_zones, pcb_export, placement |
-| Library | library |
-| Integration | integration (JLCPCB parts, Freerouting installation checks, datasheets) |
+| PCB | pcb_board, pcb_components, pcb_routing, pcb_zones, pcb_annotation, pcb_export, placement |
+| Library | library, library_edit |
+| Integration | integration (JLCPCB parts, datasheets, autorouting: DSN export, Freerouting, session import) |
 | Verification & Review | verification, design_review |
 | Config | config |
 | Templates | templates |

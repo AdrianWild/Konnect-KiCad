@@ -449,6 +449,10 @@ pub struct IpcTrack {
     /// KIID of the track, needed to delete it via delete_track. Empty only if
     /// KiCAD returned a track without an id.
     pub uuid: String,
+    /// Whether the track is locked in KiCad. Locked routing is never removed
+    /// by a Konnect bulk import.
+    #[serde(default)]
+    pub locked: bool,
     pub net_name: String,
     pub layer: String,
     pub width: f64,
@@ -460,6 +464,8 @@ pub struct IpcTrack {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcTrackArc {
     pub uuid: String,
+    #[serde(default)]
+    pub locked: bool,
     pub net_name: String,
     pub layer: String,
     pub width: f64,
@@ -562,6 +568,11 @@ pub struct IpcZone {
     pub min_thickness: Option<f64>,
     /// Rule-area prohibitions, when this is a rule area.
     pub keepout: Option<IpcKeepout>,
+    /// The copper KiCad filled, per layer: each filled polygon as rings, its
+    /// outline first and then its holes. Empty for an unfilled zone. Not
+    /// serialized: it can be large, and replies report the zone, not its fill.
+    #[serde(default, skip_serializing)]
+    pub fill: Vec<(String, Vec<Vec<Vec<IpcVector2>>>)>,
 }
 
 /// A graphic shape created on the board, as KiCad reported it back.

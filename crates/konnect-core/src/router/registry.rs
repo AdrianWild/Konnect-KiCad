@@ -64,15 +64,15 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "sch_drawing",
-        description: "Schematic graphics (rectangles, circles, arcs, polylines), text boxes, net-class directive labels, bus aliases, and renaming a net's labels",
+        description: "Schematic graphics (rectangles, circles, arcs, polylines), text boxes, embedded PNG/JPEG images, net-class directive labels, bus aliases, and renaming a net's labels",
         category: "schematic",
-        tool_count: 5,
+        tool_count: 6,
     },
     ToolsetMeta {
         name: "sch_export",
-        description: "Export schematic to SVG/PDF/PNG/netlist, run ERC, run a SPICE simulation with ngspice, and synchronize a live PCB",
+        description: "Export schematic to SVG/PDF/DXF/PostScript/PNG/netlist, run ERC, run a SPICE simulation with ngspice, and synchronize a live PCB",
         category: "schematic",
-        tool_count: 11,
+        tool_count: 12,
     },
     ToolsetMeta {
         name: "sch_hierarchy",
@@ -100,9 +100,15 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "pcb_zones",
-        description: "Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts)",
+        description: "Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts); fan surface-mount pads out to their plane; add or remove teardrops",
         category: "pcb",
-        tool_count: 4,
+        tool_count: 6,
+    },
+    ToolsetMeta {
+        name: "pcb_annotation",
+        description: "Dimensions, barcodes (QR, Data Matrix, Code 39/128) and groups on the live board: add, list, delete or dissolve",
+        category: "pcb",
+        tool_count: 5,
     },
     ToolsetMeta {
         name: "placement",
@@ -124,15 +130,15 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "library_edit",
-        description: "Edit existing library parts: delete a footprint, add or remove a pad (with fabrication property and mask/paste margins), edit a symbol's properties, copy a symbol between libraries",
+        description: "Edit existing library parts: delete a footprint, add or remove a pad (chamfered and custom shapes, fabrication property, mask/paste margins), edit a symbol's properties, add/edit/remove its pins, list/add/remove its body graphics, copy a symbol between libraries",
         category: "library",
-        tool_count: 5,
+        tool_count: 11,
     },
     ToolsetMeta {
         name: "integration",
-        description: "JLCPCB parts database, local Freerouting MCP routing, datasheet URLs",
+        description: "JLCPCB parts database, datasheet URLs, and autorouting for any board: DSN export with KiCad's own exporter, local Freerouting, session import onto the live board",
         category: "integration",
-        tool_count: 9,
+        tool_count: 11,
     },
     ToolsetMeta {
         name: "verification",
@@ -212,10 +218,15 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         "pcb_components" => Some(pcb_components::tools()),
         "pcb_routing" => Some(pcb_routing::tools()),
         "pcb_zones" => Some(pcb_zones::tools()),
+        "pcb_annotation" => Some(pcb_annotation::tools()),
         "placement" => Some(placement::tools()),
         "pcb_export" => Some(pcb_export::tools()),
         "library" => Some(library::tools()),
-        "library_edit" => Some(library_edit::tools()),
+        "library_edit" => {
+            let mut tools = library_edit::tools();
+            tools.extend(library_symbol_edit::tools());
+            Some(tools)
+        }
         "integration" => Some(integration::tools()),
         "verification" => {
             let mut tools = verification::tools();

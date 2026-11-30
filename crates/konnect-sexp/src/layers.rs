@@ -124,6 +124,56 @@ const MAX_USER: u32 = 45;
 /// A board carrying a name outside that set is **rejected outright** by KiCad —
 /// it does not degrade, the file simply will not open. `layers_canonical_names`
 /// in konnect-core keeps this in step with the enum.
+/// The layer number KiCad 10 writes for a canonical layer name in a board's
+/// `(layers ...)` block, or `None` for a name KiCad does not define.
+///
+/// Copper takes even numbers (F.Cu 0, B.Cu 2, In*N*.Cu 2*N*+2) and every other
+/// layer odd ones; read off KiCad 10.0.7's own layer table.
+pub fn layer_id(name: &str) -> Option<i32> {
+    const TECHNICAL: [(&str, i32); 18] = [
+        ("F.Mask", 1),
+        ("B.Mask", 3),
+        ("F.SilkS", 5),
+        ("B.SilkS", 7),
+        ("F.Adhes", 9),
+        ("B.Adhes", 11),
+        ("F.Paste", 13),
+        ("B.Paste", 15),
+        ("Dwgs.User", 17),
+        ("Cmts.User", 19),
+        ("Eco1.User", 21),
+        ("Eco2.User", 23),
+        ("Edge.Cuts", 25),
+        ("Margin", 27),
+        ("B.CrtYd", 29),
+        ("F.CrtYd", 31),
+        ("B.Fab", 33),
+        ("F.Fab", 35),
+    ];
+    match name {
+        "F.Cu" => return Some(0),
+        "B.Cu" => return Some(2),
+        _ => {}
+    }
+    if let Some(number) = name
+        .strip_prefix("In")
+        .and_then(|rest| rest.strip_suffix(".Cu"))
+        .and_then(|n| n.parse::<i32>().ok())
+    {
+        return (1..=30).contains(&number).then_some(2 * number + 2);
+    }
+    if let Some(number) = name
+        .strip_prefix("User.")
+        .and_then(|n| n.parse::<i32>().ok())
+    {
+        return (1..=45).contains(&number).then_some(37 + 2 * number);
+    }
+    TECHNICAL
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, id)| *id)
+}
+
 pub fn is_canonical_name(name: &str) -> bool {
     if FIXED_NAMES.contains(&name) {
         return true;
@@ -303,5 +353,31 @@ mod tests {
         let spaces = parse_sexp("(kicad_pcb\n  (layers\n    (0 \"F.Cu\" signal)\n  )\n)").unwrap();
         let tabs = parse_sexp("(kicad_pcb\n\t(layers\n\t\t(0 \"F.Cu\" signal)\n\t)\n)").unwrap();
         assert_eq!(layers(&spaces), layers(&tabs));
+    }
+
+    #[test]
+    fn layer_ids_match_kicad_10() {
+        // Read off a KiCad 10.0.7-saved board and KiCad's own layer table.
+        for (name, id) in [
+            ("F.Cu", 0),
+            ("B.Cu", 2),
+            ("In1.Cu", 4),
+            ("In2.Cu", 6),
+            ("In30.Cu", 62),
+            ("F.Mask", 1),
+            ("F.SilkS", 5),
+            ("Edge.Cuts", 25),
+            ("F.CrtYd", 31),
+            ("B.CrtYd", 29),
+            ("F.Fab", 35),
+            ("User.1", 39),
+            ("User.4", 45),
+            ("User.45", 127),
+        ] {
+            assert_eq!(layer_id(name), Some(id), "{name}");
+        }
+        for unknown in ["In0.Cu", "In31.Cu", "User.0", "User.46", "Top", "Rescue"] {
+            assert_eq!(layer_id(unknown), None, "{unknown}");
+        }
     }
 }

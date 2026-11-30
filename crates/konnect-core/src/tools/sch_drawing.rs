@@ -1,6 +1,6 @@
 //! `sch_drawing` toolset — what a schematic carries besides symbols and
-//! wires: graphic shapes, text boxes, directive labels (net-class flags), bus
-//! aliases, and renaming a net's labels.
+//! wires: graphic shapes, text boxes, embedded images, directive labels
+//! (net-class flags), bus aliases, and renaming a net's labels.
 //!
 //! File-editing, like every schematic toolset. The item syntax here is what
 //! KiCad 10.0.7 itself writes back for these items (`kicad-cli sch upgrade
@@ -148,6 +148,28 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["schematic", "net", "new_name"]
             }),
             |args, ctx| async move { handle_rename_schematic_net(args, ctx).await }
+        ),
+        tool!(
+            "add_schematic_image",
+            "Embed a PNG or JPEG image (a logo, a photo, a block diagram) in a schematic sheet, \
+             centred on `x`,`y` and drawn at `scale`. The image's bytes are stored in the \
+             .kicad_sch itself, so the sheet stays self-contained; KiCad plots it in SVG and \
+             PDF exports. Its size on the sheet follows the image's own resolution (300 PPI \
+             when the file states none) times `scale`, and is returned with the image's UUID; \
+             `batch_delete` removes it. Refuses a file that is not a PNG or JPEG, one larger \
+             than 10 MiB, and a non-positive scale; nothing is written then.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to the .kicad_sch file" },
+                    "image": { "type": "string", "description": "Path to a .png or .jpg/.jpeg file; recognised by its content, not its extension" },
+                    "x": { "type": "number", "description": "X of the image centre in mm" },
+                    "y": { "type": "number", "description": "Y of the image centre in mm" },
+                    "scale": { "type": "number", "exclusiveMinimum": 0, "default": 1, "description": "Size multiplier applied to the image's natural size" }
+                },
+                "required": ["schematic", "image", "x", "y"]
+            }),
+            |args, ctx| async move { handle_add_schematic_image(args, ctx).await }
         ),
     ]
 }
@@ -804,6 +826,252 @@ async fn handle_rename_schematic_net(
     Ok(CallToolResult::json(&body))
 }
 
+/// Largest image file `add_schematic_image` embeds. The bytes are stored in
+/// the sheet as base64, a third larger again, and KiCad parses them on every
+/// load.
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// What KiCad needs to know about an embedded image to size it.
+#[derive(Debug, Clone, PartialEq)]
+struct ImageFacts {
+    format: &'static str,
+    width_px: u32,
+    height_px: u32,
+    /// Pixels per inch as KiCad 10.0.7 sizes the image, measured from its SVG
+    /// plots: the horizontal resolution the file states, truncated to whole
+    /// units — whole dots per inch, or whole dots per centimetre times 2.54,
+    /// rounded — and 300 when the file states none (or one of at most 1).
+    /// A PNG at 2835 px/m (72 dpi) is therefore drawn at 71 PPI.
+    ppi: f64,
+}
+
+/// KiCad's PPI from a horizontal resolution and its unit.
+fn kicad_ppi(per_unit: f64, per_cm: bool) -> f64 {
+    let whole = per_unit.trunc();
+    if whole <= 1.0 {
+        300.0
+    } else if per_cm {
+        (whole * 2.54).round()
+    } else {
+        whole
+    }
+}
+
+/// Recognise a PNG or JPEG by its content and read its pixel size and
+/// resolution. Anything else, or a file truncated before its size, is `None`.
+fn image_facts(bytes: &[u8]) -> Option<ImageFacts> {
+    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let be16 = |at: usize| -> Option<u32> {
+        Some(u32::from(u16::from_be_bytes(
+            bytes.get(at..at + 2)?.try_into().ok()?,
+        )))
+    };
+    let be32 = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+
+    if bytes.starts_with(PNG_MAGIC) {
+        if bytes.get(12..16)? != b"IHDR" {
+            return None;
+        }
+        let (width_px, height_px) = (be32(16)?, be32(20)?);
+        // pHYs, when present, precedes the image data; libpng/wxWidgets read
+        // a metre-based density as dots per centimetre with two decimals.
+        let mut ppi = 300.0;
+        let mut at = 8;
+        while let (Some(length), Some(kind)) = (be32(at), bytes.get(at + 4..at + 8)) {
+            if kind == b"IDAT" || kind == b"IEND" {
+                break;
+            }
+            if kind == b"pHYs" && length >= 9 && bytes.get(at + 16) == Some(&1) {
+                ppi = kicad_ppi(f64::from(be32(at + 8)?) / 100.0, true);
+            }
+            at = at.checked_add(12 + length as usize)?;
+        }
+        return (width_px > 0 && height_px > 0).then_some(ImageFacts {
+            format: "png",
+            width_px,
+            height_px,
+            ppi,
+        });
+    }
+
+    if bytes.starts_with(b"\xFF\xD8\xFF") {
+        let mut ppi = 300.0;
+        let mut at = 2;
+        while at + 4 <= bytes.len() {
+            if bytes[at] != 0xFF {
+                return None;
+            }
+            let marker = bytes[at + 1];
+            if marker == 0xFF {
+                at += 1;
+                continue;
+            }
+            let length = be16(at + 2)? as usize;
+            if length < 2 {
+                return None;
+            }
+            let body = at + 4;
+            match marker {
+                // APP0 JFIF: version(2) units(1) Xdensity(2) Ydensity(2).
+                0xE0 if bytes.get(body..body + 5) == Some(b"JFIF\0") => {
+                    let units = *bytes.get(body + 7)?;
+                    let density = f64::from(be16(body + 8)?);
+                    // Measured against KiCad 10.0.7: a density with unit 0
+                    // ("aspect ratio only") is still taken as dots per inch.
+                    ppi = kicad_ppi(density, units == 2);
+                }
+                // Start of frame (every SOFn but DHT, JPG and DAC).
+                0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                    let height_px = be16(body + 1)?;
+                    let width_px = be16(body + 3)?;
+                    return (width_px > 0 && height_px > 0).then_some(ImageFacts {
+                        format: "jpeg",
+                        width_px,
+                        height_px,
+                        ppi,
+                    });
+                }
+                0xD9 | 0xDA => return None,
+                _ => {}
+            }
+            at = body + length - 2;
+        }
+    }
+    None
+}
+
+/// Base64 in the quoted 76-character chunks KiCad writes for `(data …)`.
+fn image_data_sexp(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let chunks: Vec<String> = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|chunk| format!("\"{}\"", String::from_utf8_lossy(chunk)))
+        .collect();
+    format!("(data {}\n\t\t)", chunks.join("\n\t\t\t"))
+}
+
+async fn handle_add_schematic_image(
+    args: &Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let path = get_path(args, "schematic")?;
+    if !is_schematic(&path) {
+        return Ok(invalid_arg("schematic", "must be a .kicad_sch file"));
+    }
+    let image_path = get_path(args, "image")?;
+    let mut point = [0.0_f64; 2];
+    for (slot, field) in point.iter_mut().zip(["x", "y"]) {
+        match require_f64(args, field) {
+            Ok(value) if value.is_finite() => *slot = value,
+            Ok(_) => return Ok(invalid_arg(field, "expected a finite number")),
+            Err(error) => return Ok(error),
+        }
+    }
+    let [x, y] = point;
+    let scale = match args.get("scale") {
+        None | Some(Value::Null) => 1.0,
+        Some(value) => match value.as_f64().filter(|s| s.is_finite() && *s > 0.0) {
+            Some(scale) => scale,
+            None => return Ok(invalid_arg("scale", "expected a positive number")),
+        },
+    };
+    let bytes = match std::fs::metadata(&image_path) {
+        Ok(meta) if meta.is_file() && meta.len() > MAX_IMAGE_BYTES as u64 => {
+            return Ok(invalid_arg(
+                "image",
+                &format!(
+                    "{} is {} bytes; the limit for an embedded image is {MAX_IMAGE_BYTES} bytes (10 MiB). Nothing was written.",
+                    image_path.display(),
+                    meta.len()
+                ),
+            ))
+        }
+        Ok(meta) if meta.is_file() => std::fs::read(&image_path)?,
+        _ => {
+            return Ok(CallToolResult::error_kind(
+                crate::mcp::error::ToolErrorKind::FileNotFound {
+                    path: image_path.display().to_string(),
+                },
+                format!("Image file not found: {}", image_path.display()),
+            ))
+        }
+    };
+    let Some(facts) = image_facts(&bytes) else {
+        return Ok(invalid_arg(
+            "image",
+            &format!(
+                "{} is not a PNG or JPEG image KiCad can embed. Nothing was written.",
+                image_path.display()
+            ),
+        ));
+    };
+    // The header alone is not enough: KiCad refuses to open a sheet whose
+    // embedded image does not decode (a truncated download, a corrupt scan),
+    // so the whole image is decoded first.
+    match image::load_from_memory(&bytes) {
+        Ok(decoded) if (decoded.width(), decoded.height()) == (facts.width_px, facts.height_px) => {
+        }
+        Ok(_) | Err(_) => {
+            return Ok(invalid_arg(
+                "image",
+                &format!(
+                    "{} does not decode as a complete PNG or JPEG image, and KiCad would refuse \
+                     to open a sheet carrying it. Nothing was written.",
+                    image_path.display()
+                ),
+            ))
+        }
+    }
+
+    let uuid = new_uuid();
+    let scale_line = if (scale - 1.0).abs() < 1e-12 {
+        String::new()
+    } else {
+        format!("\n\t\t(scale {})", mm(scale))
+    };
+    let sexp = format!(
+        "\n\t(image\n\t\t(at {} {}){scale_line}\n\t\t(uuid \"{uuid}\")\n\t\t{}\n\t)",
+        mm(x),
+        mm(y),
+        image_data_sexp(&bytes)
+    );
+    commit_items(&path, &sexp)?;
+    let saved = read_consistent(&path)?;
+    anyhow::ensure!(
+        saved.contains(&format!("(uuid \"{uuid}\")")),
+        "image is missing from {} after the write",
+        path.display()
+    );
+    let mm_per_px = 25.4 / facts.ppi * scale;
+    let (width_mm, height_mm) = (
+        f64::from(facts.width_px) * mm_per_px,
+        f64::from(facts.height_px) * mm_per_px,
+    );
+    Ok(CallToolResult::json(&json!({
+        "schematic": path.display().to_string(),
+        "uuid": uuid,
+        "format": facts.format,
+        "x": x, "y": y,
+        "scale": scale,
+        "width_px": facts.width_px,
+        "height_px": facts.height_px,
+        "ppi": facts.ppi,
+        "width_mm": (width_mm * 1e4).round() / 1e4,
+        "height_mm": (height_mm * 1e4).round() / 1e4,
+        "bounding_box": {
+            "x1": ((x - width_mm / 2.0) * 1e4).round() / 1e4,
+            "y1": ((y - height_mm / 2.0) * 1e4).round() / 1e4,
+            "x2": ((x + width_mm / 2.0) * 1e4).round() / 1e4,
+            "y2": ((y + height_mm / 2.0) * 1e4).round() / 1e4
+        },
+        "embedded_bytes": bytes.len()
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,5 +1117,104 @@ mod tests {
         assert!(sexp.contains("(start 20 20)") && sexp.contains("(type dash)"));
         assert!(sexp.contains(&uuid));
         parse_sexp(sexp.trim()).unwrap();
+    }
+
+    /// A PNG header with an optional pHYs chunk; the parser reads sizes, not
+    /// pixels, so no image data is needed.
+    fn png_header(width: u32, height: u32, phys: Option<(u32, u8)>) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], data: &[u8]| {
+            bytes.extend((data.len() as u32).to_be_bytes());
+            bytes.extend(kind);
+            bytes.extend(data);
+            bytes.extend([0, 0, 0, 0]);
+        };
+        let mut ihdr = width.to_be_bytes().to_vec();
+        ihdr.extend(height.to_be_bytes());
+        ihdr.extend([8, 2, 0, 0, 0]);
+        chunk(b"IHDR", &ihdr);
+        if let Some((per_metre, unit)) = phys {
+            let mut data = per_metre.to_be_bytes().to_vec();
+            data.extend(per_metre.to_be_bytes());
+            data.push(unit);
+            chunk(b"pHYs", &data);
+        }
+        chunk(b"IDAT", &[]);
+        chunk(b"IEND", &[]);
+        bytes
+    }
+
+    fn jpeg_header(width: u16, height: u16, units: u8, density: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        bytes.extend(b"JFIF\0");
+        bytes.extend([1, 1, units]);
+        bytes.extend(density.to_be_bytes());
+        bytes.extend(density.to_be_bytes());
+        bytes.extend([0, 0]);
+        bytes.extend([0xFF, 0xC0, 0x00, 0x11, 8]);
+        bytes.extend(height.to_be_bytes());
+        bytes.extend(width.to_be_bytes());
+        bytes.extend([3; 12]);
+        bytes
+    }
+
+    #[test]
+    fn image_resolution_follows_kicads_measured_ppi() {
+        // Each expectation was measured from KiCad 10.0.7's SVG plot of the
+        // same image embedded in a sheet.
+        let facts = image_facts(&png_header(40, 20, None)).unwrap();
+        assert_eq!(
+            (facts.format, facts.width_px, facts.height_px),
+            ("png", 40, 20)
+        );
+        assert_eq!(facts.ppi, 300.0);
+        assert_eq!(
+            image_facts(&png_header(40, 20, Some((2835, 1))))
+                .unwrap()
+                .ppi,
+            71.0
+        );
+        assert_eq!(
+            image_facts(&png_header(40, 20, Some((3937, 1))))
+                .unwrap()
+                .ppi,
+            99.0
+        );
+        assert_eq!(
+            image_facts(&png_header(40, 20, Some((2835, 0))))
+                .unwrap()
+                .ppi,
+            300.0
+        );
+        let jpeg = image_facts(&jpeg_header(40, 20, 0, 72)).unwrap();
+        assert_eq!(
+            (jpeg.format, jpeg.width_px, jpeg.height_px),
+            ("jpeg", 40, 20)
+        );
+        assert_eq!(jpeg.ppi, 72.0);
+        assert_eq!(image_facts(&jpeg_header(40, 20, 1, 72)).unwrap().ppi, 72.0);
+        assert_eq!(image_facts(&jpeg_header(40, 20, 2, 40)).unwrap().ppi, 102.0);
+        assert_eq!(image_facts(&jpeg_header(40, 20, 0, 1)).unwrap().ppi, 300.0);
+    }
+
+    #[test]
+    fn non_images_and_truncated_images_are_not_recognised() {
+        assert!(image_facts(b"GIF89a....").is_none());
+        assert!(image_facts(b"").is_none());
+        assert!(image_facts(&png_header(40, 20, None)[..20]).is_none());
+        assert!(image_facts(&png_header(0, 20, None)).is_none());
+        assert!(image_facts(&jpeg_header(40, 20, 1, 72)[..24]).is_none());
+    }
+
+    #[test]
+    fn image_data_is_written_in_kicads_76_character_chunks() {
+        let sexp = image_data_sexp(&[0u8; 120]);
+        let node = parse_sexp(&sexp).unwrap();
+        let chunks: Vec<&str> = (1..)
+            .map_while(|index| node.get(index).and_then(|value| value.as_str()))
+            .collect();
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks[..2].iter().all(|chunk| chunk.len() == 76));
+        assert_eq!(chunks.concat().len(), 160);
     }
 }

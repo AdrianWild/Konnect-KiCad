@@ -182,6 +182,49 @@ fn is_adoptable(_path: &Path) -> bool {
     false
 }
 
+/// Every KiCad API endpoint this user could talk to, in the directories KiCad
+/// creates them in: `api.sock` and the `api-<pid>.sock` a second KiCad opens
+/// when the first already holds `api.sock`.
+///
+/// Used to find which running KiCad holds a board when the configured one does
+/// not. Like [`detect_ipc_address`], this only lists and checks ownership; it
+/// never connects.
+pub fn discover_endpoints() -> Vec<String> {
+    let mut directories = candidate_socket_paths()
+        .into_iter()
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect::<Vec<_>>();
+    directories.dedup();
+    endpoints_in(&directories, is_adoptable)
+}
+
+fn endpoints_in(directories: &[PathBuf], is_adoptable: impl Fn(&Path) -> bool) -> Vec<String> {
+    let mut found = Vec::new();
+    for directory in directories {
+        let mut names = match std::fs::read_dir(directory) {
+            Ok(entries) => entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            // A Windows pipe has no file; its candidates are the fixed names.
+            Err(_) => vec!["api.sock".to_string()],
+        };
+        names.sort();
+        for name in names {
+            let is_kicad =
+                name == "api.sock" || (name.starts_with("api-") && name.ends_with(".sock"));
+            let path = directory.join(&name);
+            if is_kicad && is_adoptable(&path) {
+                let address = format_address(&path);
+                if !found.contains(&address) {
+                    found.push(address);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Format a socket path the way KiCad prints it, so a detected address and a
 /// pasted one are the same string.
 fn format_address(path: &Path) -> String {
@@ -191,6 +234,24 @@ fn format_address(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoints_include_a_second_kicads_socket_and_skip_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["api.sock", "api-4242.sock", "api.lock", "other.sock"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let found = endpoints_in(&[dir.path().to_path_buf()], |_| true);
+        assert_eq!(
+            found,
+            [
+                format_address(&dir.path().join("api-4242.sock")),
+                format_address(&dir.path().join("api.sock")),
+            ]
+        );
+        assert!(endpoints_in(&[dir.path().to_path_buf()], |_| false).is_empty());
+    }
 
     #[test]
     fn candidates_start_with_the_temp_dir_socket() {

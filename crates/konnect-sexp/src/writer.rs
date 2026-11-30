@@ -104,8 +104,7 @@ pub fn apply_edits(mut content: String, mut edits: Vec<SexpEdit>) -> String {
 /// can itself fail on a locked or read-only directory, and a write already
 /// failing is the wrong moment to start reporting a second error.
 pub fn write_atomic(path: &Path, content: &str) -> Result<(), SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let _lock = acquire_document_lock(path, LockMode::Exclusive)?;
     write_atomic_unlocked(path, content)
 }
 
@@ -153,8 +152,7 @@ pub fn write_atomic_if_unchanged(
     expected: &str,
     content: &str,
 ) -> Result<(), SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let _lock = acquire_document_lock(path, LockMode::Exclusive)?;
 
     let current = read_string_unlocked(path)?;
     if current != expected {
@@ -177,8 +175,7 @@ pub fn transact_atomic<T>(
     path: &Path,
     update: impl FnOnce(&str) -> Result<(String, T), SexpError>,
 ) -> Result<T, SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let _lock = acquire_document_lock(path, LockMode::Exclusive)?;
     let current = read_string_unlocked(path)?;
     let (next, result) = update(&current)?;
 
@@ -196,8 +193,7 @@ pub fn transact_atomic<T>(
 
 /// Read a complete document while participating in the document lock.
 pub fn read_consistent(path: &Path) -> Result<String, SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock_shared(&lock)?;
+    let _lock = acquire_document_lock(path, LockMode::Shared)?;
     read_string_unlocked(path)
 }
 
@@ -209,9 +205,164 @@ pub(crate) fn read_string_unlocked(path: &Path) -> Result<String, SexpError> {
     Ok(content)
 }
 
-pub(crate) fn open_document_lock(path: &Path) -> Result<std::fs::File, SexpError> {
-    let lock_path = document_lock_path(path)?;
-    open_lock_file(&lock_path)
+/// How a lock is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+/// Lock the document's lock file and return it held.
+pub(crate) fn acquire_document_lock(
+    path: &Path,
+    mode: LockMode,
+) -> Result<std::fs::File, SexpError> {
+    acquire_lock_at(&document_lock_path(path)?, mode)
+}
+
+/// Hold the process-wide lock named `name` (for anything that is not a
+/// document: a KiCad API endpoint, say). Blocks until it is free.
+///
+/// The lock lives in the same state directory as document locks, so Konnect
+/// processes serving different AI sessions take turns on it too.
+pub fn acquire_named_lock(name: &str) -> Result<std::fs::File, SexpError> {
+    acquire_lock_at(&named_lock_path(name)?, LockMode::Exclusive)
+}
+
+/// [`acquire_named_lock`], giving up after `wait`. `Ok(None)` means someone
+/// else held it the whole time.
+pub fn acquire_named_lock_within(
+    name: &str,
+    wait: std::time::Duration,
+) -> Result<Option<std::fs::File>, SexpError> {
+    acquire_lock_within(&named_lock_path(name)?, wait)
+}
+
+fn named_lock_path(name: &str) -> Result<PathBuf, SexpError> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"konnect-named-lock-v1\0");
+    hasher.update(name.as_bytes());
+    Ok(lock_directory()?.join(format!("{:x}.lock", hasher.finalize())))
+}
+
+fn acquire_lock_within(
+    lock_path: &Path,
+    wait: std::time::Duration,
+) -> Result<Option<std::fs::File>, SexpError> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let lock = open_lock_file(lock_path)?;
+        match <std::fs::File as FileExt>::try_lock(&lock) {
+            Ok(()) => {
+                if is_file_at(&lock, lock_path)? {
+                    return Ok(Some(lock));
+                }
+                continue;
+            }
+            // Someone else holds it: wait. Any other failure is a real error,
+            // not a busy lock, and is reported as one.
+            Err(fs4::TryLockError::WouldBlock) => {}
+            Err(fs4::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Open and lock a lock file, then prove the file locked is still the one at
+/// the path.
+///
+/// [`prune_stale_locks`] removes lock files nobody holds. A process that
+/// opened one just before it was removed would otherwise lock a file no one
+/// else can find, while the next process creates and locks a new one; both
+/// would believe they hold the lock. Re-checking after locking closes that.
+fn acquire_lock_at(lock_path: &Path, mode: LockMode) -> Result<std::fs::File, SexpError> {
+    for _ in 0..16 {
+        let lock = open_lock_file(lock_path)?;
+        match mode {
+            LockMode::Shared => <std::fs::File as FileExt>::lock_shared(&lock)?,
+            LockMode::Exclusive => <std::fs::File as FileExt>::lock(&lock)?,
+        }
+        if is_file_at(&lock, lock_path)? {
+            return Ok(lock);
+        }
+    }
+    Err(SexpError::InvalidValue(format!(
+        "lock file {} kept being replaced while it was being locked",
+        lock_path.display()
+    )))
+}
+
+#[cfg(unix)]
+fn is_file_at(file: &std::fs::File, path: &Path) -> Result<bool, SexpError> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(at_path) => Ok(at_path.dev() == held.dev() && at_path.ino() == held.ino()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Windows refuses to delete a file another handle holds open for locking,
+/// and [`prune_stale_locks`] removes nothing there, so the path cannot change
+/// underneath a lock.
+#[cfg(not(unix))]
+fn is_file_at(_file: &std::fs::File, _path: &Path) -> Result<bool, SexpError> {
+    Ok(true)
+}
+
+/// Remove lock files older than `max_age` that nobody holds. Returns how many
+/// were removed.
+///
+/// A lock file is created per document ever written and was never removed,
+/// so the directory grows without bound (tens of thousands of empty files
+/// after a few weeks of test runs). Each is removed only while this process
+/// holds it exclusively; [`acquire_lock_at`] makes that safe for a process
+/// that opened it a moment earlier. Unix only.
+pub fn prune_stale_locks(max_age: std::time::Duration) -> Result<usize, SexpError> {
+    if cfg!(not(unix)) {
+        return Ok(0);
+    }
+    prune_stale_locks_in(&lock_directory()?, max_age)
+}
+
+fn prune_stale_locks_in(
+    directory: &Path,
+    max_age: std::time::Duration,
+) -> Result<usize, SexpError> {
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in std::fs::read_dir(directory)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if path.extension().and_then(OsStr::to_str) != Some("lock") {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let old_enough = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if !metadata.file_type().is_file() || !old_enough {
+            continue;
+        }
+        let Ok(lock) = open_lock_file(&path) else {
+            continue;
+        };
+        if <std::fs::File as FileExt>::try_lock(&lock).is_err() {
+            continue;
+        }
+        if is_file_at(&lock, &path).unwrap_or(false) && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Refuse a `.kicad_sch` or `.kicad_pcb` mutation while KiCad's sibling lock
@@ -312,8 +463,13 @@ fn reject_non_file_lock_path(path: &Path) -> Result<(), SexpError> {
     }
 }
 
-fn document_lock_path(path: &Path) -> Result<PathBuf, SexpError> {
-    let state_root = match std::env::var_os("KONNECT_STATE_DIR") {
+fn lock_directory() -> Result<PathBuf, SexpError> {
+    let state_root = state_root()?;
+    prepare_lock_directory(&state_root)
+}
+
+fn state_root() -> Result<PathBuf, SexpError> {
+    Ok(match std::env::var_os("KONNECT_STATE_DIR") {
         Some(value) if !value.is_empty() => {
             let root = PathBuf::from(value);
             if !root.is_absolute() {
@@ -331,8 +487,11 @@ fn document_lock_path(path: &Path) -> Result<PathBuf, SexpError> {
                         .to_owned(),
                 )
             })?,
-    };
-    document_lock_path_in(&state_root, path)
+    })
+}
+
+fn document_lock_path(path: &Path) -> Result<PathBuf, SexpError> {
+    document_lock_path_in(&state_root()?, path)
 }
 
 fn document_lock_path_in(state_root: &Path, path: &Path) -> Result<PathBuf, SexpError> {
@@ -341,7 +500,11 @@ fn document_lock_path_in(state_root: &Path, path: &Path) -> Result<PathBuf, Sexp
     let file_name = path.file_name().ok_or_else(|| {
         SexpError::InvalidValue(format!("document path has no filename: {}", path.display()))
     })?;
+    let lock_directory = prepare_lock_directory(state_root)?;
+    Ok(lock_directory.join(document_lock_name(canonical_parent.as_os_str(), file_name)))
+}
 
+fn prepare_lock_directory(state_root: &Path) -> Result<PathBuf, SexpError> {
     let lock_directory = state_root.join("locks");
     std::fs::create_dir_all(&lock_directory)?;
     let lock_directory_metadata = std::fs::symlink_metadata(&lock_directory)?;
@@ -363,8 +526,7 @@ fn document_lock_path_in(state_root: &Path, path: &Path) -> Result<PathBuf, Sexp
         }
         directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     }
-
-    Ok(lock_directory.join(document_lock_name(canonical_parent.as_os_str(), file_name)))
+    Ok(lock_directory)
 }
 
 fn document_lock_name(canonical_parent: &OsStr, file_name: &OsStr) -> String {
@@ -398,8 +560,7 @@ fn hash_native_os_str(hasher: &mut Sha256, value: &OsStr) {
 /// The new file takes the ordinary create mode — `0o666 & !umask` on Unix,
 /// the same as any other newly created file.
 pub fn write_new_atomic(path: &Path, content: &str) -> Result<(), SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let _lock = acquire_document_lock(path, LockMode::Exclusive)?;
     write_new_atomic_unlocked(path, content)
 }
 
@@ -1710,5 +1871,80 @@ mod atomic_write_tests {
         );
         let final_content = std::fs::read_to_string(path).unwrap();
         assert!(final_content == "first" || final_content == "second");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lock_lifecycle_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn an_unheld_old_lock_is_pruned_and_a_held_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = dir.path().join("free.lock");
+        let held_path = dir.path().join("held.lock");
+        std::fs::write(&free, "").unwrap();
+        let held = acquire_lock_at(&held_path, LockMode::Exclusive).unwrap();
+        std::fs::write(dir.path().join("not-a-lock.txt"), "").unwrap();
+
+        let removed = prune_stale_locks_in(dir.path(), Duration::ZERO).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!free.exists());
+        assert!(held_path.exists(), "a lock someone holds stays");
+        assert!(dir.path().join("not-a-lock.txt").exists());
+        drop(held);
+    }
+
+    #[test]
+    fn a_young_lock_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("new.lock"), "").unwrap();
+        assert_eq!(
+            prune_stale_locks_in(dir.path(), Duration::from_secs(3600)).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_lock_removed_between_open_and_lock_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.lock");
+        // Open the file, then let it be replaced before checking: the check
+        // must see that the path no longer names the file that was opened.
+        let opened = open_lock_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(!is_file_at(&opened, &path).unwrap());
+        // And acquiring afresh lands on the file at the path.
+        let lock = acquire_lock_at(&path, LockMode::Exclusive).unwrap();
+        assert!(is_file_at(&lock, &path).unwrap());
+    }
+
+    #[test]
+    fn a_bounded_wait_gives_up_while_the_lock_is_held_and_succeeds_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("endpoint.lock");
+        let first = acquire_lock_at(&path, LockMode::Exclusive).unwrap();
+        let started = std::time::Instant::now();
+        assert!(acquire_lock_within(&path, Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        drop(first);
+        assert!(acquire_lock_within(&path, Duration::from_millis(100))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn a_named_lock_excludes_a_second_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("endpoint.lock");
+        let first = acquire_lock_at(&path, LockMode::Exclusive).unwrap();
+        let second = open_lock_file(&path).unwrap();
+        assert!(<std::fs::File as FileExt>::try_lock(&second).is_err());
+        drop(first);
+        assert!(<std::fs::File as FileExt>::try_lock(&second).is_ok());
     }
 }

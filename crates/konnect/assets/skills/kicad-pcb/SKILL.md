@@ -323,6 +323,41 @@ route_differential_pair(board, net_pos, net_neg, x1, y1, x2, y2, gap?, layer?, w
   before or after this call is yours to correct
 - Common pairs: USB_D+/USB_D-, LVDS_P/LVDS_N
 
+### Autorouting a whole board
+
+For a board with many connections, route with Freerouting instead of track by
+track. This works for any board; `export_specctra_dsn` / `apply_specctra_ses`
+are a stricter pair limited to two-layer, front-only boards with straight
+outlines and no zones.
+
+1. `export_board_dsn` with `unrouted_nets` set to the plane nets (e.g.
+   `["GND"]`). Freerouting does not connect surface-mount pads to a plane, so
+   those nets are joined in step 4 instead.
+2. `route_specctra_dsn` on that DSN (`check_freerouting` first if unsure the
+   JAR is installed).
+3. `import_specctra_session` as a dry run; read what it would create and
+   remove and any warnings, then run it for real. Footprints never move. Use
+   `mode: "replace"` only to swap in a re-route, after reading its dry run.
+4. `fanout_plane_pads` for the plane nets, dry run first. Pads it reports as
+   not done need a hand-placed via.
+5. `refill_zones`, then `run_drc`. Compare the narrowest new track that step 3
+   reports with the board's minimum track width: Freerouting narrows tracks to
+   squeeze through gaps.
+
+Each of steps 3 and 4 is one undo step in KiCad (Ctrl+Z). Nothing is saved.
+
+### Teardrops, dimensions, barcodes, groups, layers
+
+- **Teardrops:** `set_teardrops` needs the board closed in KiCad (KiCad's API
+  cannot switch them on). KiCad builds them and keeps them current on every
+  refill. With the board open, tell the user to use Edit > Edit Teardrops.
+- **Dimensions, barcodes, groups** (`pcb_annotation`, board open in KiCad):
+  `add_dimension` reports the measurement KiCad drew; place `add_barcode`
+  clear of pads and silkscreen, since KiCad's DRC keeps 1 mm around it.
+- **More copper layers:** `add_layer` with `copper_layer_count` works on an
+  open board too. Afterwards ask the user to open Board Setup > Physical
+  Stackup once; neither KiCad nor Konnect rebuilds the stackup otherwise.
+
 ### Netclasses
 
 Define routing rules for groups of nets:

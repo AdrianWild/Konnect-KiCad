@@ -29,6 +29,12 @@ use tracing::{debug, warn};
 /// instead of falling back on [`COMMAND_RECV_TIMEOUT`].
 const LAYER_NAME_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long one command keeps asking a KiCad that answers AS_BUSY. Long
+/// enough to outlast a zone refill after a commit; short enough that an open
+/// dialog is reported promptly instead of looking like a hang.
+const BUSY_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+const BUSY_RETRY_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(40);
+const BUSY_RETRY_MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 /// How long a command waits for KiCad's reply when the caller has no deadline
 /// of its own. Long enough for slow board operations like a zone refill.
 const COMMAND_RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -172,6 +178,7 @@ fn tracks_from_items(
                 .unwrap_or_default();
             tracks.push(IpcTrack {
                 uuid,
+                locked: track.locked == kiapi::common::types::LockedState::LsLocked as i32,
                 net_name: net_name.to_string(),
                 layer: layer_name.to_string(),
                 width: track
@@ -227,6 +234,7 @@ fn arcs_from_items(
             continue;
         }
         arcs.push(IpcTrackArc {
+            locked: arc.locked == kiapi::common::types::LockedState::LsLocked as i32,
             uuid: arc
                 .id
                 .as_ref()
@@ -412,6 +420,43 @@ fn zones_from_items(items: &[prost_types::Any]) -> Vec<IpcZone> {
             clearance,
             min_thickness,
             keepout,
+            fill: zone
+                .filled_polygons
+                .iter()
+                .map(|filled| {
+                    let ring = |line: &kiapi::common::types::PolyLine| {
+                        line.nodes
+                            .iter()
+                            .filter_map(|node| match node.geometry.as_ref()? {
+                                Geometry::Point(point) => Some(point),
+                                Geometry::Arc(arc) => arc.end.as_ref(),
+                            })
+                            .map(|point| IpcVector2 {
+                                x: crate::builders::nm_to_mm(point.x_nm),
+                                y: crate::builders::nm_to_mm(point.y_nm),
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let polygons = filled
+                        .shapes
+                        .as_ref()
+                        .map(|set| {
+                            set.polygons
+                                .iter()
+                                .map(|polygon| {
+                                    polygon
+                                        .outline
+                                        .iter()
+                                        .chain(polygon.holes.iter())
+                                        .map(ring)
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    (layer_enum_to_name(filled.layer).to_string(), polygons)
+                })
+                .collect(),
         });
     }
     zones
@@ -438,6 +483,86 @@ fn board_origin_type(drill: bool) -> kiapi::board::commands::BoardOriginType {
         kiapi::board::commands::BoardOriginType::BotDrill
     } else {
         kiapi::board::commands::BoardOriginType::BotGrid
+    }
+}
+
+/// The pads of one decoded footprint instance, in absolute board coordinates.
+fn footprint_pads(
+    fp: &kiapi::board::types::FootprintInstance,
+    reference: &str,
+) -> Result<Vec<IpcPad>> {
+    let definition = fp
+        .definition
+        .as_ref()
+        .with_context(|| format!("footprint '{reference}' has no definition"))?;
+    let mut pads = Vec::new();
+    for child in &definition.items {
+        if !crate::builders::any_is(child, "kiapi.board.types.Pad") {
+            continue;
+        }
+        let pad = kiapi::board::types::Pad::decode(child.value.as_slice())
+            .with_context(|| format!("footprint '{reference}' has an unreadable pad"))?;
+        let position = pad.position.with_context(|| {
+            format!(
+                "footprint '{reference}' pad '{}' has no position",
+                pad.number
+            )
+        })?;
+        let layers = pad
+            .pad_stack
+            .as_ref()
+            .map(|stack| {
+                stack
+                    .layers
+                    .iter()
+                    .map(|layer| layer_enum_to_name(*layer).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let geometry = pad_geometry(&pad);
+        let uuid = kiid_value(pad.id.clone());
+        pads.push(IpcPad {
+            uuid: (!uuid.is_empty()).then_some(uuid),
+            number: pad.number,
+            x: nm_to_mm(position.x_nm),
+            y: nm_to_mm(position.y_nm),
+            net: pad.net.map(|net| net.name).unwrap_or_default(),
+            layers,
+            pad_type: pad_type_name(pad.r#type),
+            rotation_deg: geometry.rotation_deg,
+            shape: geometry.shape,
+            size: geometry.size,
+            drill: geometry.drill,
+            copper_layers: geometry.copper_layers,
+        });
+    }
+    Ok(pads)
+}
+
+fn enabled_layers_from(
+    resp: &kiapi::board::commands::BoardEnabledLayersResponse,
+) -> IpcEnabledLayers {
+    let layers = resp
+        .layers
+        .iter()
+        .map(|&l| {
+            let bl = kiapi::board::types::BoardLayer::try_from(l)
+                .unwrap_or(kiapi::board::types::BoardLayer::BlUndefined);
+            IpcLayer {
+                name: bl
+                    .as_str_name()
+                    .trim_start_matches("BL_")
+                    .replace('_', ".")
+                    .to_string(),
+                id: l,
+                kind: String::new(),
+                display_name: None,
+            }
+        })
+        .collect();
+    IpcEnabledLayers {
+        copper_layer_count: resp.copper_layer_count,
+        layers,
     }
 }
 
@@ -1339,6 +1464,12 @@ pub struct KiCadIpcClient {
     client_name: String,
     bound_board: std::sync::Mutex<Option<BoundBoardTarget>>,
     recovery: Option<std::sync::Mutex<RecoveryWindow>>,
+    /// The connection to KiCad, kept between this client's commands. Opening
+    /// one costs about 0.16 ms per command (measured against KiCad 10.0.7), so
+    /// a call that sends dozens reuses it. Only an idle connection whose last
+    /// exchange completed is kept; any failure drops it, and the recovery mode
+    /// never reuses one.
+    connection: std::sync::Mutex<Option<nng::Socket>>,
 }
 
 #[derive(Clone)]
@@ -1369,6 +1500,7 @@ impl KiCadIpcClient {
             client_name: format!("konnect-{}", std::process::id()),
             bound_board: std::sync::Mutex::new(None),
             recovery: None,
+            connection: std::sync::Mutex::new(None),
         }
     }
 
@@ -1398,6 +1530,37 @@ impl KiCadIpcClient {
     /// failure, not a [`TransportUnreachable`] one — the caller ran out of
     /// patience, which is no evidence about the endpoint.
     fn send_command_within(
+        &self,
+        command: &impl Message,
+        type_name: &str,
+        recv_timeout: std::time::Duration,
+    ) -> Result<Option<prost_types::Any>> {
+        // KiCad answers AS_BUSY from the check at the top of every handler,
+        // before the handler does any work: while a dialog or tool is active,
+        // and for a moment after a commit while it refills zones or reloads
+        // models. The request was refused, not half-applied, so sending the
+        // same request again is not a replay of a mutation. Without this, a
+        // run of quick edits fails at random on the ones that land in that
+        // moment. A recovery window keeps its own no-resend rules.
+        let started = std::time::Instant::now();
+        let mut pause = BUSY_RETRY_FIRST_PAUSE;
+        loop {
+            let result = self.send_command_once(command, type_name, recv_timeout);
+            let Err(error) = &result else {
+                return result;
+            };
+            let busy = ApiStatusError::from_error(error)
+                .is_some_and(|status| status.code == kiapi::common::ApiStatusCode::AsBusy as i32);
+            if !busy || self.recovery.is_some() || started.elapsed() + pause > BUSY_RETRY_BUDGET {
+                return result;
+            }
+            debug!("[BETA] IPC {type_name}: KiCad busy, retrying in {pause:?}");
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(BUSY_RETRY_MAX_PAUSE);
+        }
+    }
+
+    fn send_command_once(
         &self,
         command: &impl Message,
         type_name: &str,
@@ -1434,9 +1597,22 @@ impl KiCadIpcClient {
             crate::redact_endpoint(&self.socket_path)
         );
 
-        // Connect via NNG req0 socket
-        let socket =
-            nng::Socket::new(nng::Protocol::Req0).context("Failed to create NNG socket")?;
+        // Connect via NNG req0 socket, reusing this client's idle connection
+        // when it has one (never in recovery mode).
+        let reusable = self.recovery.is_none();
+        let cached = if reusable {
+            self.connection
+                .lock()
+                .ok()
+                .and_then(|mut connection| connection.take())
+        } else {
+            None
+        };
+        let fresh = cached.is_none();
+        let socket = match cached {
+            Some(socket) => socket,
+            None => nng::Socket::new(nng::Protocol::Req0).context("Failed to create NNG socket")?,
+        };
 
         // Bound every step: a busy or wedged KiCAD must produce an error the
         // tools can surface, never an indefinite hang (the predecessor
@@ -1484,7 +1660,9 @@ impl KiCadIpcClient {
         };
 
         let diagnostic_dial_url = crate::redact_endpoint(&dial_url);
-        let dial = if recovery_remaining.is_some() {
+        let dial = if !fresh {
+            Ok(())
+        } else if recovery_remaining.is_some() {
             socket.dial_async(&dial_url)
         } else {
             socket.dial(&dial_url)
@@ -1541,6 +1719,13 @@ impl KiCadIpcClient {
                 reason: format!("NNG recv failed after send: {e}"),
             })
         })?;
+        // The exchange completed, so the connection is idle and can carry
+        // this client's next command.
+        if reusable {
+            if let Ok(mut connection) = self.connection.lock() {
+                *connection = Some(socket.clone());
+            }
+        }
         let late = self.recovery.is_some()
             && recovery_remaining.is_none()
             && receive_started.elapsed() >= recv_timeout;
@@ -1674,6 +1859,7 @@ impl KiCadIpcClient {
                 budget,
                 deadline: None,
             })),
+            connection: std::sync::Mutex::new(None),
         };
         scoped.run_commit(description, operation)
     }
@@ -2762,9 +2948,13 @@ impl KiCadIpcClient {
 
     /// Refill zones on the board.
     pub fn refill_zones(&self) -> Result<()> {
-        let doc = self.get_board_document()?;
+        self.refill_zones_in(self.get_board_document()?)
+    }
+
+    /// Refill every zone of one exact open board.
+    pub fn refill_zones_in(&self, document: kiapi::common::types::DocumentSpecifier) -> Result<()> {
         let cmd = kiapi::board::commands::RefillZones {
-            board: Some(doc),
+            board: Some(document),
             zones: vec![],
         };
         self.send_command(&cmd, "kiapi.board.commands.RefillZones")?;
@@ -2793,9 +2983,21 @@ impl KiCadIpcClient {
 
     /// Save the open board document.
     pub fn save_board(&self) -> Result<()> {
-        let doc = self.get_board_document()?;
+        self.save_open_board().map(|_| ())
+    }
+
+    /// Save the first board open at this endpoint and say which file it was.
+    pub fn save_open_board(&self) -> Result<Option<PathBuf>> {
+        let document = self.get_board_document()?;
+        let path = board_document_path(&document);
+        self.save_board_in(document)?;
+        Ok(path)
+    }
+
+    /// Save one exact open board to its file.
+    pub fn save_board_in(&self, document: kiapi::common::types::DocumentSpecifier) -> Result<()> {
         let cmd = kiapi::common::commands::SaveDocument {
-            document: Some(doc),
+            document: Some(document),
         };
         self.send_command(&cmd, "kiapi.common.commands.SaveDocument")?;
         Ok(())
@@ -2986,54 +3188,83 @@ impl KiCadIpcClient {
                 );
             }
 
-            let definition = fp
-                .definition
-                .as_ref()
-                .with_context(|| format!("footprint '{reference}' has no definition"))?;
-            let mut pads = Vec::new();
-            for child in &definition.items {
-                if !crate::builders::any_is(child, "kiapi.board.types.Pad") {
-                    continue;
-                }
-                let pad = kiapi::board::types::Pad::decode(child.value.as_slice())
-                    .with_context(|| format!("footprint '{reference}' has an unreadable pad"))?;
-                let position = pad.position.with_context(|| {
-                    format!(
-                        "footprint '{reference}' pad '{}' has no position",
-                        pad.number
-                    )
-                })?;
-                let layers = pad
-                    .pad_stack
-                    .as_ref()
-                    .map(|stack| {
-                        stack
-                            .layers
-                            .iter()
-                            .map(|layer| layer_enum_to_name(*layer).to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let geometry = pad_geometry(&pad);
-                let uuid = kiid_value(pad.id.clone());
-                pads.push(IpcPad {
-                    uuid: (!uuid.is_empty()).then_some(uuid),
-                    number: pad.number,
-                    x: nm_to_mm(position.x_nm),
-                    y: nm_to_mm(position.y_nm),
-                    net: pad.net.map(|net| net.name).unwrap_or_default(),
-                    layers,
-                    pad_type: pad_type_name(pad.r#type),
-                    rotation_deg: geometry.rotation_deg,
-                    shape: geometry.shape,
-                    size: geometry.size,
-                    drill: geometry.drill,
-                    copper_layers: geometry.copper_layers,
-                });
-            }
-            found = Some(pads);
+            found = Some(footprint_pads(&fp, reference)?);
         }
         Ok(found)
+    }
+
+    /// The copper outline of each pad on one layer, as KiCad computes it (custom
+    /// shapes merged, curves as segments), in absolute board millimetres.
+    /// Pads with no copper on that layer come back with no points.
+    pub fn get_pad_polygons_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        pad_ids: &[String],
+        layer: kiapi::board::types::BoardLayer,
+    ) -> Result<std::collections::HashMap<String, Vec<(f64, f64)>>> {
+        let mut found = std::collections::HashMap::new();
+        for chunk in pad_ids.chunks(500) {
+            let cmd = kiapi::board::commands::GetPadShapeAsPolygon {
+                board: Some(document.clone()),
+                pads: chunk
+                    .iter()
+                    .map(|id| kiapi::common::types::Kiid { value: id.clone() })
+                    .collect(),
+                layer: layer as i32,
+            };
+            let Some(any) = self.send_command(&cmd, "kiapi.board.commands.GetPadShapeAsPolygon")?
+            else {
+                anyhow::bail!("KiCad returned no pad polygons");
+            };
+            let response: kiapi::board::commands::PadShapeAsPolygonResponse = unpack_any(&any)?;
+            for (pad, polygon) in response.pads.iter().zip(response.polygons.iter()) {
+                let points = polygon
+                    .outline
+                    .as_ref()
+                    .map(|line| {
+                        line.nodes
+                            .iter()
+                            .filter_map(|node| match node.geometry.as_ref()? {
+                                kiapi::common::types::poly_line_node::Geometry::Point(p) => {
+                                    Some((nm_to_mm(p.x_nm), nm_to_mm(p.y_nm)))
+                                }
+                                kiapi::common::types::poly_line_node::Geometry::Arc(arc) => arc
+                                    .end
+                                    .as_ref()
+                                    .map(|p| (nm_to_mm(p.x_nm), nm_to_mm(p.y_nm))),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                found.insert(pad.value.clone(), points);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Every pad of every footprint on one exact open document, with the
+    /// reference of the footprint that owns it, in absolute board coordinates.
+    pub fn get_all_footprint_pads_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<Vec<(String, IpcPad)>> {
+        let items = self.get_items_in(
+            document,
+            kiapi::common::types::KiCadObjectType::KotPcbFootprint,
+        )?;
+        let mut all = Vec::new();
+        for item in &items {
+            if !crate::builders::any_is(item, "kiapi.board.types.FootprintInstance") {
+                continue;
+            }
+            let fp = kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
+                .context("KiCad returned an unreadable footprint instance")?;
+            let reference = footprint_reference(&fp).to_string();
+            for pad in footprint_pads(&fp, &reference)? {
+                all.push((reference.clone(), pad));
+            }
+        }
+        Ok(all)
     }
 
     /// Read the board's graphics — shapes, text, textboxes, and dimensions —
@@ -5376,28 +5607,34 @@ impl KiCadIpcClient {
             anyhow::bail!("KiCad returned no enabled-layer set for the requested board");
         };
         let resp: kiapi::board::commands::BoardEnabledLayersResponse = unpack_any(&any)?;
-        let layers = resp
-            .layers
-            .iter()
-            .map(|&l| {
-                let bl = kiapi::board::types::BoardLayer::try_from(l)
-                    .unwrap_or(kiapi::board::types::BoardLayer::BlUndefined);
-                IpcLayer {
-                    name: bl
-                        .as_str_name()
-                        .trim_start_matches("BL_")
-                        .replace('_', ".")
-                        .to_string(),
-                    id: l,
-                    kind: String::new(),
-                    display_name: None,
-                }
-            })
-            .collect();
-        Ok(IpcEnabledLayers {
-            copper_layer_count: resp.copper_layer_count,
-            layers,
-        })
+        Ok(enabled_layers_from(&resp))
+    }
+
+    /// Set the board's copper layer count and enabled non-copper layers, with
+    /// KiCad's `SetBoardEnabledLayers`, and return the set KiCad reports back.
+    ///
+    /// KiCad deletes everything on a layer this disables, with no undo; the
+    /// caller must only ever add layers (see `add_layer`).
+    pub fn set_enabled_layers_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        copper_layer_count: u32,
+        non_copper_layers: Vec<kiapi::board::types::BoardLayer>,
+    ) -> Result<IpcEnabledLayers> {
+        let cmd = kiapi::board::commands::SetBoardEnabledLayers {
+            board: Some(document),
+            copper_layer_count,
+            layers: non_copper_layers
+                .into_iter()
+                .map(|layer| layer as i32)
+                .collect(),
+        };
+        let Some(any) = self.send_command(&cmd, "kiapi.board.commands.SetBoardEnabledLayers")?
+        else {
+            anyhow::bail!("KiCad returned no enabled-layer set after changing the layers");
+        };
+        let resp: kiapi::board::commands::BoardEnabledLayersResponse = unpack_any(&any)?;
+        Ok(enabled_layers_from(&resp))
     }
 
     /// As [`Self::get_enabled_layers_in`], also resolving the name KiCad shows

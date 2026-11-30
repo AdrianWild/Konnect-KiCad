@@ -6,7 +6,7 @@ and evidence agree. Opening or updating an issue is the best way to influence
 priority.
 
 **Fork status.** This repository continues from upstream v0.13.0 and is
-versioned by date; the current release is 2026.11.26 (see
+versioned by date; the current release is 2026.11.29 (see
 [CHANGELOG.md](CHANGELOG.md)). That release delivered, from the lists below:
 schematic title-block support (#714's scope); the mirror tool for placed
 symbols (part of #450/#613); rule areas (#715); kicad-cli design variants and

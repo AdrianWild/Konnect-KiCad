@@ -1,5 +1,6 @@
 pub mod config_resolution;
 pub mod design_hash;
+pub(crate) mod dsn_export;
 pub(crate) mod freerouting_mcp;
 pub mod gates;
 pub mod guidance;
@@ -12,6 +13,7 @@ pub mod router;
 pub(crate) mod runtime_info;
 pub(crate) mod specctra;
 pub(crate) mod specctra_ses;
+pub(crate) mod specctra_session;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tools;

@@ -6,10 +6,10 @@ PCBs in KiCad 10. This repository is an independent fork of
 AGPL-3.0 from upstream v0.13.0. It is not affiliated with or endorsed by the
 original authors.
 
-**271 tools across 24 on-demand toolsets.** That is 43 tools and three
+**288 tools across 25 on-demand toolsets.** That is 60 tools and four
 toolsets more than upstream v0.13.0.
 
-Current release: **2026.11.26** · [Changelog](CHANGELOG.md)
+Current release: **2026.11.30** · [Changelog](CHANGELOG.md)
 
 This README covers what the fork changes. For what Konnect is, how it works
 and how to set it up with an AI client, see the
@@ -18,9 +18,10 @@ apply to this fork unless a section below says otherwise.
 
 ## What this fork adds
 
-Release 2026.11.26 adds 43 tools and many options to existing ones. Each
-file-based feature is checked by KiCad's own re-save, render, netlist, DRC or
-ERC; each live-board feature was exercised against a running KiCad 10.0.7.
+Release 2026.11.26 added 43 tools and many options to existing ones; the
+rows marked *2026.11.30* add 17 more from that release. Each file-based
+feature is checked by KiCad's own re-save, render, netlist, DRC or ERC; each
+live-board feature was exercised against a running KiCad 10.0.7.
 
 | Area | Added |
 |---|---|
@@ -32,17 +33,24 @@ ERC; each live-board feature was exercised against a running KiCad 10.0.7.
 | PCB zones | rule areas (keepouts), editing a zone in place, multi-layer and hatched pours, thermal and island settings |
 | PCB board | graphics on any layer (non-rectangular outlines, cutouts), footprint DNP / BOM / position / lock flags, PCB title block, grid and drill origins, text variables |
 | Rules | custom DRC rules (length, skew, diff-pair, via count, `disallow`, …) verified by KiCad before they are written; DRC/ERC severities; differential-pair net-class settings; markers in KiCad's DRC panel |
-| Libraries | add and remove footprint pads, pad fabrication properties, delete a footprint, edit a symbol's properties, copy a symbol between libraries |
+| Libraries | add and remove footprint pads, pad fabrication properties, delete a footprint, edit a symbol's properties, copy a symbol between libraries; *2026.11.30:* edit a symbol's pins and body graphics, chamfered and custom pads |
+| Autorouting (*2026.11.30*) | `export_board_dsn` for any board (more layers, parts on the back, curved outlines, planes; KiCad's exporter, or Konnect's own for KiCad 11), `import_specctra_session` (any Freerouting session onto the open board in one undo step, footprints never moved), `fanout_plane_pads` (vias from surface-mount pads to their plane, which Freerouting does not do) |
+| PCB (*2026.11.30*) | teardrops built by KiCad's own generator; dimensions, barcodes and groups; adding copper layers to an open board |
+| Schematic (*2026.11.30*) | DXF and PostScript plots; embedded images |
+| Several KiCads and AI sessions (*2026.11.30*) | Konnect finds the KiCad that has the board open, and live calls to one KiCad take turns across sessions |
 
 Also in this release:
 
 - **Behaviour changes** to a few existing tools, listed in
   [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 - **Performance:** bulk footprint-flag edits and schematic rotate, move and
-  mirror are faster; figures are in the [changelog](CHANGELOG.md).
-- **Not implemented:** teardrops, dimensions, groups, barcodes, schematic
-  images, symbol pin and graphic editing, custom and chamfered pads. The
-  changelog lists these with everything that was and was not verified.
+  mirror are faster. *2026.11.30:* repeat symbol searches take milliseconds
+  instead of seconds, custom DRC rules list instantly when unchanged, plane
+  fan-out is about ten times faster, and `load_toolset` and `query_traces`
+  send much smaller replies. Figures are in the [changelog](CHANGELOG.md).
+- **Limits:** teardrops need the board closed in KiCad (its API cannot set
+  them); schematic HPGL plots are gone from KiCad 10. The changelog lists
+  everything that was and was not verified.
 
 Every tool, by toolset, is in [tool-directory.md](tool-directory.md).
 
@@ -53,7 +61,7 @@ only; on other platforms, build from source.
 
 **KiCad plugin (macOS, Apple Silicon)**
 
-1. Download `konnect-pcm-v2026.11.26-macos.zip` from this repository's Releases
+1. Download `konnect-pcm-v2026.11.29-macos.zip` from this repository's Releases
    page.
 2. In KiCad, open **Plugin and Content Manager → Install from File** and select
    the zip.

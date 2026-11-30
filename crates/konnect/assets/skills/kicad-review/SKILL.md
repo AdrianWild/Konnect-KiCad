@@ -34,6 +34,10 @@ load_toolset('sch_analysis')     # get net info, trace connections, inspect comp
 load_toolset('pcb_routing')      # query_traces, get_nets_list
 ```
 
+`query_traces` returns the first 100 tracks with the total that matched and a
+count per layer. Use those counts for a review; page with `limit` and `offset`
+only when individual tracks matter.
+
 Always call `get_active_toolsets()` first to see what is already loaded.
 
 ## Evidence hierarchy

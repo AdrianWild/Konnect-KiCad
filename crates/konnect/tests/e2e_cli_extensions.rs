@@ -1680,6 +1680,398 @@ fn library_edits_survive_kicads_library_resave() {
     assert!(!footprint.exists());
 }
 
+/// The vertex count and bounding-box size (mm) of every filled `<path>` in an
+/// SVG KiCad plotted: one per pad on a copper-only footprint plot.
+fn svg_paths(svg: &str) -> Vec<(usize, f64, f64)> {
+    let mut out = Vec::new();
+    for chunk in svg.split("<path").skip(1) {
+        let Some(d) = chunk.split("d=\"").nth(1).and_then(|d| d.split('"').next()) else {
+            continue;
+        };
+        let points: Vec<(f64, f64)> = d
+            .split(|c: char| c.is_whitespace() || c == 'M' || c == 'L' || c == 'Z')
+            .filter_map(|pair| {
+                let (x, y) = pair.split_once(',')?;
+                Some((x.parse().ok()?, y.parse().ok()?))
+            })
+            .collect();
+        if points.is_empty() {
+            continue;
+        }
+        let (min_x, max_x, min_y, max_y) = points.iter().fold(
+            (f64::MAX, f64::MIN, f64::MAX, f64::MIN),
+            |(a, b, c, d), (x, y)| (a.min(*x), b.max(*x), c.min(*y), d.max(*y)),
+        );
+        out.push((points.len(), max_x - min_x, max_y - min_y));
+    }
+    out
+}
+
+fn has_path(paths: &[(usize, f64, f64)], vertices: Option<usize>, width: f64, height: f64) -> bool {
+    paths.iter().any(|(n, w, h)| {
+        vertices.is_none_or(|v| v == *n) && (w - width).abs() < 0.02 && (h - height).abs() < 0.02
+    })
+}
+
+/// Chamfered and custom pads, symbol pins and symbol graphics, judged by
+/// KiCad: its library re-save must keep every one, and its SVG plot must draw
+/// them.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn pad_shapes_pins_and_symbol_graphics_survive_kicads_resave_and_plot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mcp = Mcp::spawn(&["library_edit", "library", "pcb_export"]);
+
+    // ── Footprint: two new pads, two edited ones. ──
+    let pretty = dir.path().join("qa.pretty");
+    std::fs::create_dir(&pretty).unwrap();
+    let footprint = pretty.join("C_0603.kicad_mod");
+    std::fs::copy(fixture("c_0603_1608metric_kicad10.kicad_mod"), &footprint).unwrap();
+    let added = mcp.ok(
+        "add_footprint_pad",
+        json!({
+            "footprint_path": s(&footprint), "number": "5", "type": "smd", "shape": "chamfered_rect",
+            "x": 0, "y": 2, "width": 1, "height": 1,
+            "chamfer_ratio": 0.25, "chamfer_corners": ["top_left", "bottom_right"]
+        }),
+    );
+    assert_eq!(added["shape"]["shape"], "chamfered_rect", "{added}");
+    let added = mcp.ok(
+        "add_footprint_pad",
+        json!({
+            "footprint_path": s(&footprint), "number": "6", "type": "smd", "shape": "custom",
+            "x": 2, "y": 2, "width": 0.5, "height": 0.5, "anchor_shape": "circle",
+            "primitives": [{ "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 0 }, { "x": 1, "y": 1 }] }]
+        }),
+    );
+    assert_eq!(added["shape"]["primitive_count"], 1, "{added}");
+    let edited = mcp.ok(
+        "edit_footprint_pad",
+        json!({
+            "footprint_path": s(&footprint), "pad_number": "1",
+            "shape": "chamfered_rect", "chamfer_corners": ["top_right"], "chamfer_ratio": 0.3
+        }),
+    );
+    assert_eq!(
+        edited["pads"][0]["chamfer_corners"],
+        json!(["top_right"]),
+        "{edited}"
+    );
+    mcp.ok(
+        "edit_footprint_pad",
+        json!({
+            "footprint_path": s(&footprint), "pad_number": "2", "shape": "custom",
+            "primitives": [{ "points": [{ "x": 0, "y": -0.4 }, { "x": 1.5, "y": -0.4 }, { "x": 1.5, "y": 0.4 }, { "x": 0, "y": 0.4 }] }]
+        }),
+    );
+    for (args, field) in [
+        (
+            json!({ "number": "7", "type": "smd", "shape": "chamfered_rect", "x": 3, "y": 0, "width": 1, "height": 1 }),
+            "chamfer_corners",
+        ),
+        (
+            json!({ "number": "7", "type": "smd", "shape": "custom", "x": 3, "y": 0, "width": 1, "height": 1 }),
+            "primitives",
+        ),
+    ] {
+        let mut full = args;
+        full["footprint_path"] = json!(s(&footprint));
+        let refusal = mcp.refused("add_footprint_pad", full);
+        assert!(refusal.contains(field), "{refusal}");
+    }
+    let refusal = mcp.refused(
+        "edit_footprint_pad",
+        json!({ "footprint_path": s(&footprint), "pad_number": "6", "chamfer_corners": ["top_left"] }),
+    );
+    assert!(refusal.contains("not a chamfered rectangle"), "{refusal}");
+
+    mcp.ok(
+        "upgrade_file_format",
+        json!({ "path": s(&pretty), "force": true }),
+    );
+    let saved = std::fs::read_to_string(&footprint).unwrap();
+    for needle in [
+        "(pad \"5\" smd roundrect",
+        "(chamfer_ratio 0.25)",
+        "(chamfer top_left bottom_right)",
+        "(pad \"1\" smd roundrect",
+        "(chamfer_ratio 0.3)",
+        "(chamfer top_right)",
+        "(pad \"6\" smd custom",
+        "(anchor circle)",
+        "(pad \"2\" smd custom",
+        "(anchor rect)",
+        "(gr_poly",
+    ] {
+        assert!(
+            saved.contains(needle),
+            "KiCad's re-save lost {needle}:\n{saved}"
+        );
+    }
+    let plotted = mcp.ok(
+        "export_footprint_svg",
+        json!({
+            "library_path": s(&pretty), "output_dir": s(&dir.path().join("fp-svg")),
+            "footprint": "C_0603", "layers": ["F.Cu"]
+        }),
+    );
+    let svg = std::fs::read_to_string(dir.path().join("fp-svg").join(&names(&plotted)[0])).unwrap();
+    let paths = svg_paths(&svg);
+    assert_eq!(paths.len(), 4, "one path per pad: {paths:?}");
+    // Two chamfered corners make a hexagon, one a pentagon.
+    assert!(has_path(&paths, Some(6), 1.0, 1.0), "pad 5: {paths:?}");
+    assert!(has_path(&paths, Some(5), 0.9, 0.95), "pad 1: {paths:?}");
+    // A custom pad is its anchor merged with its polygons.
+    assert!(has_path(&paths, None, 1.25, 1.25), "pad 6: {paths:?}");
+    assert!(has_path(&paths, None, 1.95, 0.95), "pad 2: {paths:?}");
+
+    // ── Symbol: pins and graphics on a symbol created here. ──
+    let library = dir.path().join("qa.kicad_sym");
+    mcp.ok(
+        "create_symbol",
+        json!({
+            "library_path": s(&library), "name": "PARTX", "reference_prefix": "U",
+            "pins": [
+                { "number": "1", "name": "IN", "type": "input", "x": -7.62, "y": 0, "angle": 0 },
+                { "number": "2", "name": "OUT", "type": "output", "x": 7.62, "y": 0, "angle": 180 }
+            ]
+        }),
+    );
+    let pin = mcp.ok(
+        "add_symbol_pin",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "number": "3", "name": "EN",
+            "type": "input", "style": "inverted", "x": -7.62, "y": -2.54, "angle": 0, "length": 2.54
+        }),
+    );
+    assert_eq!(pin["added_pin"]["style"], "inverted", "{pin}");
+    mcp.ok(
+        "add_symbol_pin",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "number": "4", "name": "HID",
+            "type": "power_in", "x": 0, "y": 5.08, "angle": 270, "hidden": true
+        }),
+    );
+    let refusal = mcp.refused(
+        "add_symbol_pin",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "number": "3", "name": "DUP",
+            "type": "input", "x": 0, "y": 0
+        }),
+    );
+    assert!(refusal.contains("already used"), "{refusal}");
+    mcp.ok(
+        "edit_symbol_pin",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "pin_number": "1",
+            "name": "VIN", "type": "power_in", "style": "clock", "length": 3.81,
+            "x": -8.89, "name_text_size_mm": 1.0, "number_text_size_mm": 0.9
+        }),
+    );
+    mcp.ok(
+        "delete_symbol_pin",
+        json!({ "library_path": s(&library), "symbol_name": "PARTX", "pin_number": "2" }),
+    );
+    let circle = mcp.ok(
+        "add_symbol_graphic",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "type": "circle",
+            "center": { "x": 0, "y": 0 }, "radius_mm": 1.27, "stroke_width_mm": 0.254,
+            "fill": "color", "fill_color": { "r": 255, "g": 0, "b": 0, "a": 1 }
+        }),
+    );
+    let (unit, body_style) = (circle["unit"].clone(), circle["body_style"].clone());
+    mcp.ok(
+        "add_symbol_graphic",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "type": "text",
+            "text": "QA", "at": { "x": 0, "y": -3.81 }, "angle": 90, "text_size_mm": 1.27
+        }),
+    );
+    let arc = mcp.ok(
+        "add_symbol_graphic",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "type": "arc",
+            "start": { "x": -1, "y": 2 }, "mid": { "x": 0, "y": 3 }, "end": { "x": 1, "y": 2 },
+            "stroke_width_mm": 0.254, "fill": "none"
+        }),
+    );
+    let refusal = mcp.refused(
+        "delete_symbol_graphic",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "unit": unit, "body_style": body_style,
+            "graphic_index": arc["added"]["graphic_index"], "type": "circle"
+        }),
+    );
+    assert!(refusal.contains("stale"), "{refusal}");
+    mcp.ok(
+        "delete_symbol_graphic",
+        json!({
+            "library_path": s(&library), "symbol_name": "PARTX", "unit": unit, "body_style": body_style,
+            "graphic_index": arc["added"]["graphic_index"], "type": "arc"
+        }),
+    );
+
+    // Multi-unit and De Morgan, on a library KiCad wrote.
+    let gates = dir.path().join("gates.kicad_sym");
+    std::fs::copy(fixture("symbol_edit_kicad10.kicad_sym"), &gates).unwrap();
+    let refusal = mcp.refused(
+        "edit_symbol_pin",
+        json!({ "library_path": s(&gates), "symbol_name": "GATE2", "pin_number": "4", "name": "X" }),
+    );
+    assert!(refusal.contains("ambiguous_target"), "{refusal}");
+    let refusal = mcp.refused(
+        "add_symbol_pin",
+        json!({ "library_path": s(&gates), "symbol_name": "DERIVED", "number": "9", "name": "X", "type": "input", "x": 0, "y": 0 }),
+    );
+    assert!(refusal.contains("extends"), "{refusal}");
+    mcp.ok(
+        "edit_symbol_pin",
+        json!({ "library_path": s(&gates), "symbol_name": "GATE2", "pin_number": "4", "unit": 2, "body_style": 2, "name": "A_ALT", "style": "inverted_clock" }),
+    );
+    mcp.ok(
+        "add_symbol_pin",
+        json!({ "library_path": s(&gates), "symbol_name": "GATE2", "number": "8", "name": "OE", "type": "input", "x": -7.62, "y": 5.08, "unit": 2, "body_style": 0 }),
+    );
+    mcp.ok(
+        "edit_symbol_pin",
+        json!({ "library_path": s(&gates), "symbol_name": "GATE2", "pin_number": "14", "new_unit": 1, "new_body_style": 0 }),
+    );
+
+    for path in [&library, &gates] {
+        mcp.ok(
+            "upgrade_file_format",
+            json!({ "path": s(path), "force": true }),
+        );
+    }
+    // KiCad's re-save, read back through Konnect's own reader.
+    let listed = mcp.ok(
+        "list_symbol_graphics",
+        json!({ "library_path": s(&library), "symbol_name": "PARTX" }),
+    );
+    let units = listed["units"].as_array().unwrap();
+    let pins: Vec<&Value> = units
+        .iter()
+        .flat_map(|u| u["pins"].as_array().unwrap())
+        .collect();
+    let by_number = |n: &str| {
+        *pins
+            .iter()
+            .find(|p| p["number"] == n)
+            .unwrap_or_else(|| panic!("pin {n} lost: {listed}"))
+    };
+    assert!(
+        pins.iter().all(|p| p["number"] != "2"),
+        "deleted pin 2 is back: {listed}"
+    );
+    let vin = by_number("1");
+    assert_eq!(
+        (
+            vin["name"].as_str(),
+            vin["type"].as_str(),
+            vin["style"].as_str()
+        ),
+        (Some("VIN"), Some("power_in"), Some("clock")),
+        "{vin}"
+    );
+    assert_eq!(
+        (vin["length"].as_f64(), vin["x"].as_f64()),
+        (Some(3.81), Some(-8.89)),
+        "{vin}"
+    );
+    assert_eq!(
+        (
+            vin["name_text_size_mm"].as_f64(),
+            vin["number_text_size_mm"].as_f64()
+        ),
+        (Some(1.0), Some(0.9)),
+        "{vin}"
+    );
+    assert_eq!(by_number("3")["style"], "inverted");
+    assert_eq!(by_number("4")["hidden"], true);
+    let graphics: Vec<&Value> = units
+        .iter()
+        .flat_map(|u| u["graphics"].as_array().unwrap())
+        .collect();
+    assert!(
+        graphics.iter().any(|g| g["type"] == "circle"
+            && g["fill"] == "color"
+            && g["fill_color"]["r"] == 255.0),
+        "{listed}"
+    );
+    assert!(
+        graphics
+            .iter()
+            .any(|g| g["type"] == "text" && g["text"] == "QA" && g["angle"] == 90.0),
+        "{listed}"
+    );
+    assert!(
+        graphics.iter().all(|g| g["type"] != "arc"),
+        "deleted arc is back: {listed}"
+    );
+
+    let gate_list = mcp.ok(
+        "list_symbol_graphics",
+        json!({ "library_path": s(&gates), "symbol_name": "GATE2" }),
+    );
+    let placed = |number: &str| -> Vec<(i64, i64, String)> {
+        gate_list["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|u| u["pins"].as_array().unwrap().iter().map(move |p| (u, p)))
+            .filter(|(_, p)| p["number"] == number)
+            .map(|(u, p)| {
+                (
+                    u["unit"].as_i64().unwrap(),
+                    u["body_style"].as_i64().unwrap(),
+                    p["name"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(placed("14"), vec![(1, 0, "VCC".to_string())], "{gate_list}");
+    assert_eq!(placed("8"), vec![(2, 0, "OE".to_string())], "{gate_list}");
+    assert!(
+        placed("4").contains(&(2, 2, "A_ALT".to_string())),
+        "{gate_list}"
+    );
+
+    // KiCad's plot draws what was written.
+    let out = dir.path().join("sym-svg");
+    let plotted = mcp.ok(
+        "export_symbol_svg",
+        json!({ "library_path": s(&library), "output_dir": s(&out), "symbol": "PARTX" }),
+    );
+    let svg: String = names(&plotted)
+        .iter()
+        .map(|file| std::fs::read_to_string(out.join(file)).unwrap())
+        .collect();
+    for drawn in [
+        "<desc>VIN</desc>",
+        "<desc>EN</desc>",
+        "<desc>QA</desc>",
+        "fill:#FF0000",
+    ] {
+        assert!(svg.contains(drawn), "KiCad's plot lacks {drawn}");
+    }
+    for gone in ["<desc>OUT</desc>", "<desc>HID</desc>"] {
+        assert!(!svg.contains(gone), "KiCad's plot still draws {gone}");
+    }
+    let gate_out = dir.path().join("gate-svg");
+    let plotted = mcp.ok(
+        "export_symbol_svg",
+        json!({ "library_path": s(&gates), "output_dir": s(&gate_out), "symbol": "GATE2" }),
+    );
+    let gate_svg: String = names(&plotted)
+        .iter()
+        .map(|file| std::fs::read_to_string(gate_out.join(file)).unwrap())
+        .collect();
+    for drawn in ["<desc>A_ALT</desc>", "<desc>OE</desc>"] {
+        assert!(gate_svg.contains(drawn), "KiCad's plot lacks {drawn}");
+    }
+}
+
 /// A circuit built with the schematic tools, exported by KiCad and simulated
 /// by ngspice. Skipped (not failed) where ngspice is not installed.
 #[test]
@@ -1787,4 +2179,435 @@ fn a_divider_built_with_the_tools_simulates_to_the_expected_voltage() {
         json!({ "schematic": s(&schematic), "analysis": "op", "probes": ["/nope"] }),
     );
     assert!(refusal.contains("not a result vector"), "{refusal}");
+}
+
+/// Whether `text` is a complete DXF as kicad-cli writes one: it opens a
+/// `SECTION` group, has a header, and closes with the `EOF` group.
+fn is_complete_dxf(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    lines.len() > 6
+        && lines[0] == "0"
+        && lines[1] == "SECTION"
+        && lines[3] == "HEADER"
+        && lines.iter().rev().find(|line| !line.is_empty()) == Some(&"EOF")
+}
+
+/// Whether `text` is a complete PostScript document with one page per sheet.
+fn is_complete_postscript(text: &str) -> bool {
+    text.starts_with("%!PS-Adobe-3.0")
+        && text.contains("%%Pages: 1")
+        && text.matches("showpage").count() == 1
+        && text.trim_end().ends_with("%%EOF")
+}
+
+/// DXF and PostScript plots, judged by what kicad-cli wrote: one complete
+/// file per sheet for a hierarchy, one for a single sheet, the root alone on
+/// request, options that change the plot, and refusals that write nothing.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn schematic_dxf_and_postscript_plots_come_from_kicad() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "single_pin_nets.kicad_sch",
+        "single_pin_nets_child.kicad_sch",
+    ] {
+        std::fs::copy(fixture(name), dir.path().join(name)).unwrap();
+    }
+    let hierarchy = dir.path().join("single_pin_nets.kicad_sch");
+    let single = dir.path().join("rail.kicad_sch");
+    std::fs::copy(fixture("power_rail.kicad_sch"), &single).unwrap();
+    let mut mcp = Mcp::spawn(&["sch_export"]);
+
+    let file_names = |body: &Value| -> Vec<String> {
+        body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| {
+                Path::new(file["path"].as_str().unwrap())
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    for (format, complete) in [
+        ("dxf", is_complete_dxf as fn(&str) -> bool),
+        ("ps", is_complete_postscript),
+    ] {
+        // Two sheets: the root and its child, each a complete file.
+        let out = dir.path().join(format!("{format}-all"));
+        let body = mcp.ok(
+            "export_schematic_plot",
+            json!({ "schematic": s(&hierarchy), "output_dir": s(&out), "format": format }),
+        );
+        assert_eq!(
+            file_names(&body),
+            vec![
+                format!("single_pin_nets-Child.{format}"),
+                format!("single_pin_nets.{format}")
+            ],
+            "{body}"
+        );
+        for file in body["files"].as_array().unwrap() {
+            let path = file["path"].as_str().unwrap();
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(complete(&text), "{path} is not a complete {format} file");
+            assert_eq!(file["bytes"].as_u64().unwrap(), text.len() as u64);
+        }
+        // KiCad wrote nothing else beside them (no staging left behind).
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+
+        // Root sheet only.
+        let root = dir.path().join(format!("{format}-root"));
+        let body = mcp.ok(
+            "export_schematic_plot",
+            json!({ "schematic": s(&hierarchy), "output_dir": s(&root), "format": format, "all_sheets": false }),
+        );
+        assert_eq!(file_names(&body), vec![format!("single_pin_nets.{format}")]);
+
+        // A single-sheet schematic gives one file.
+        let one = dir.path().join(format!("{format}-single"));
+        let body = mcp.ok(
+            "export_schematic_plot",
+            json!({ "schematic": s(&single), "output_dir": s(&one), "format": format }),
+        );
+        assert_eq!(file_names(&body), vec![format!("rail.{format}")]);
+        let full = std::fs::read_to_string(one.join(format!("rail.{format}"))).unwrap();
+        assert!(complete(&full));
+
+        // The options reach KiCad: without the drawing sheet, in black and
+        // white, with a default font and hop-overs, the plot is still complete
+        // and smaller than the one with a border and title block.
+        let bare = dir.path().join(format!("{format}-bare"));
+        let mut options = json!({
+            "schematic": s(&single), "output_dir": s(&bare), "format": format,
+            "exclude_drawing_sheet": true, "black_and_white": true,
+            "default_font": "KiCad Font", "draw_hop_over": true,
+            "variables": [{ "name": "REV", "value": "Q" }]
+        });
+        if format == "ps" {
+            options["no_background_color"] = json!(true);
+            options["theme"] = json!("_builtin_default");
+        }
+        mcp.ok("export_schematic_plot", options);
+        let stripped = std::fs::read_to_string(bare.join(format!("rail.{format}"))).unwrap();
+        assert!(complete(&stripped));
+        assert!(
+            stripped.len() < full.len(),
+            "excluding the drawing sheet did not shrink the {format} plot ({} vs {})",
+            stripped.len(),
+            full.len()
+        );
+    }
+
+    // Exporting again replaces the files, as the SVG export does.
+    let out = dir.path().join("dxf-all");
+    mcp.ok(
+        "export_schematic_plot",
+        json!({ "schematic": s(&hierarchy), "output_dir": s(&out), "format": "dxf" }),
+    );
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+
+    // Refusals write nothing, not even the output directory.
+    let refused_dir = dir.path().join("refused");
+    let refusal = mcp.refused(
+        "export_schematic_plot",
+        json!({ "schematic": s(&single), "output_dir": s(&refused_dir), "format": "dxf", "no_background_color": true }),
+    );
+    assert!(refusal.contains("no_background_color"), "{refusal}");
+    let refusal = mcp.refused(
+        "export_schematic_plot",
+        json!({ "schematic": s(&single), "output_dir": s(&refused_dir), "format": "hpgl" }),
+    );
+    assert!(refusal.contains("format"), "{refusal}");
+    let refusal = mcp.refused(
+        "export_schematic_plot",
+        json!({ "schematic": s(&dir.path().join("missing.kicad_sch")), "output_dir": s(&refused_dir), "format": "ps" }),
+    );
+    assert!(refusal.contains("not found"), "{refusal}");
+    assert!(!refused_dir.exists());
+
+    // HPGL is absent because KiCad 10 itself refuses to plot it.
+    let hpgl = Command::new(find_kicad_cli())
+        .args(["sch", "export", "hpgl", "--output"])
+        .arg(dir.path().join("hpgl"))
+        .arg(&single)
+        .output()
+        .unwrap();
+    assert!(!hpgl.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&hpgl.stdout),
+        String::from_utf8_lossy(&hpgl.stderr)
+    );
+    assert!(
+        said.to_lowercase().contains("hpgl is no longer supported"),
+        "{said}"
+    );
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for group in bytes.chunks(3) {
+        let n = group.iter().enumerate().fold(0u32, |acc, (i, byte)| {
+            acc | u32::from(*byte) << (16 - 8 * i)
+        });
+        for i in 0..4 {
+            if i <= group.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The `(data …)` payload of the image with `uuid`, chunks joined.
+fn embedded_image_data(sheet: &str, uuid: &str) -> Option<String> {
+    let at = sheet.find(&format!("(uuid \"{uuid}\")"))?;
+    let data = at + sheet[at..].find("(data")?;
+    let end = data + sheet[data..].find(')')?;
+    Some(
+        sheet[data + "(data".len()..end]
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .collect(),
+    )
+}
+
+/// SVG `<image x= y=` positions, in plot order.
+fn svg_image_origins(svg: &str) -> Vec<(f64, f64)> {
+    svg.match_indices("<image ")
+        .map(|(at, _)| {
+            let attr = |name: &str| -> f64 {
+                let key = format!("{name}=\"");
+                let from = at + svg[at..].find(&key).unwrap() + key.len();
+                let to = from + svg[from..].find('"').unwrap();
+                svg[from..to].parse().unwrap()
+            };
+            (attr("x"), attr("y"))
+        })
+        .collect()
+}
+
+/// An embedded image, judged by KiCad: it survives KiCad's own re-save byte
+/// for byte, is drawn by the SVG and PDF plotters at the size and place the
+/// tool reported, and `batch_delete` removes it by UUID.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn schematic_image_survives_kicads_resave_and_reaches_its_plots() {
+    let dir = tempfile::tempdir().unwrap();
+    let schematic = dir.path().join("d.kicad_sch");
+    std::fs::copy(fixture("power_rail.kicad_sch"), &schematic).unwrap();
+    let png = fixture("schematic_image_40x20.png");
+    let jpeg = fixture("schematic_image_40x20_72dpi.jpg");
+    let mut mcp = Mcp::spawn(&["sch_drawing", "sch_export", "sch_batch", "pcb_export"]);
+
+    // Without a stated resolution a PNG is 300 PPI: 40 px = 3.3867 mm.
+    let first = mcp.ok(
+        "add_schematic_image",
+        json!({ "schematic": s(&schematic), "image": s(&png), "x": 100, "y": 50, "scale": 2 }),
+    );
+    assert_eq!(first["format"], "png", "{first}");
+    assert_eq!(first["ppi"], 300.0);
+    assert!((first["width_mm"].as_f64().unwrap() - 6.7733).abs() < 1e-3);
+    let second = mcp.ok(
+        "add_schematic_image",
+        json!({ "schematic": s(&schematic), "image": s(&jpeg), "x": 150, "y": 60 }),
+    );
+    assert_eq!(second["format"], "jpeg", "{second}");
+    assert_eq!(second["ppi"], 72.0);
+    assert!((second["width_mm"].as_f64().unwrap() - 14.1111).abs() < 1e-3);
+    let ids = [
+        first["uuid"].as_str().unwrap().to_string(),
+        second["uuid"].as_str().unwrap().to_string(),
+    ];
+
+    // Refusals leave the sheet exactly as it was.
+    let before = std::fs::read_to_string(&schematic).unwrap();
+    let not_an_image = dir.path().join("notes.png");
+    std::fs::write(&not_an_image, "not an image").unwrap();
+    let refusal = mcp.refused(
+        "add_schematic_image",
+        json!({ "schematic": s(&schematic), "image": s(&not_an_image), "x": 1, "y": 1 }),
+    );
+    assert!(refusal.contains("not a PNG or JPEG"), "{refusal}");
+    // A PNG cut off after its header: the header reads fine, but KiCad
+    // refuses to open a sheet carrying it, so it is refused before writing.
+    let truncated = dir.path().join("truncated.png");
+    std::fs::write(&truncated, &std::fs::read(&png).unwrap()[..60]).unwrap();
+    let refusal = mcp.refused(
+        "add_schematic_image",
+        json!({ "schematic": s(&schematic), "image": s(&truncated), "x": 1, "y": 1 }),
+    );
+    assert!(refusal.contains("does not decode"), "{refusal}");
+    mcp.refused(
+        "add_schematic_image",
+        json!({ "schematic": s(&schematic), "image": s(&png), "x": 1, "y": 1, "scale": 0 }),
+    );
+    let refusal = mcp.refused(
+        "add_schematic_image",
+        json!({ "schematic": s(&schematic), "image": s(&dir.path().join("absent.png")), "x": 1, "y": 1 }),
+    );
+    assert!(refusal.contains("not found"), "{refusal}");
+    let lock = dir.path().join("~d.kicad_sch.lck");
+    std::fs::write(&lock, "{}").unwrap();
+    let refusal = mcp.refused(
+        "add_schematic_image",
+        json!({ "schematic": s(&schematic), "image": s(&png), "x": 1, "y": 1 }),
+    );
+    assert!(refusal.contains("editor lock"), "{refusal}");
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(std::fs::read_to_string(&schematic).unwrap(), before);
+
+    // KiCad re-saves the sheet; both images keep their UUID and exact bytes,
+    // and KiCad writes the block exactly as Konnect did.
+    let upgraded = mcp.ok(
+        "upgrade_file_format",
+        json!({ "path": s(&schematic), "force": true }),
+    );
+    assert_eq!(upgraded["kind"], "schematic", "{upgraded}");
+    let saved = std::fs::read_to_string(&schematic).unwrap();
+    for (id, source) in ids.iter().zip([&png, &jpeg]) {
+        assert_eq!(
+            embedded_image_data(&saved, id).as_deref(),
+            Some(base64(&std::fs::read(source).unwrap()).as_str()),
+            "KiCad dropped or changed image {id} on re-save"
+        );
+        let block_start = before.find(&format!("(uuid \"{id}\")")).unwrap();
+        let block = &before[before[..block_start].rfind("(image").unwrap()..];
+        let block = &block[..block.find("\n\t)").unwrap() + 3];
+        assert!(
+            saved.contains(block),
+            "KiCad rewrote the image block:\n{block}"
+        );
+    }
+
+    // KiCad plots both images, centred where the tool said, at its size.
+    mcp.ok(
+        "export_schematic_svg",
+        json!({ "schematic": s(&schematic), "output": s(&dir.path().join("o.svg")) }),
+    );
+    let svg = std::fs::read_to_string(dir.path().join("d.svg")).unwrap();
+    let origins = svg_image_origins(&svg);
+    assert_eq!(origins.len(), 2, "KiCad did not plot both images");
+    for body in [&first, &second] {
+        let corner = (
+            body["bounding_box"]["x1"].as_f64().unwrap(),
+            body["bounding_box"]["y1"].as_f64().unwrap(),
+        );
+        assert!(
+            origins
+                .iter()
+                .any(|(x, y)| (x - corner.0).abs() < 0.01 && (y - corner.1).abs() < 0.01),
+            "no plotted image starts at {corner:?}: {origins:?}"
+        );
+    }
+    let pdf = dir.path().join("d.pdf");
+    mcp.ok(
+        "export_schematic_pdf",
+        json!({ "schematic": s(&schematic), "output": s(&pdf) }),
+    );
+    let pdf_bytes = std::fs::read(&pdf).unwrap();
+    let image_objects = pdf_bytes
+        .windows(b"/Subtype /Image".len())
+        .filter(|window| *window == b"/Subtype /Image")
+        .count();
+    assert_eq!(image_objects, 2, "KiCad's PDF does not carry both images");
+
+    // batch_delete removes an image by UUID, and KiCad stops drawing it.
+    mcp.ok(
+        "batch_delete",
+        json!({ "schematic": s(&schematic), "uuids": [ids[0]] }),
+    );
+    let saved = std::fs::read_to_string(&schematic).unwrap();
+    assert!(!saved.contains(&ids[0]) && saved.contains(&ids[1]));
+    mcp.ok(
+        "export_schematic_svg",
+        json!({ "schematic": s(&schematic), "output": s(&dir.path().join("o.svg")) }),
+    );
+    let svg = std::fs::read_to_string(dir.path().join("d.svg")).unwrap();
+    assert_eq!(svg_image_origins(&svg).len(), 1);
+}
+
+/// A bus labelled `{USB}` with wires labelled DP and DM entering it. Whether
+/// those nets belong to the bus depends only on the `USB` alias in the
+/// project file.
+const ALIAS_BUS_SHEET: &str = r#"(kicad_sch
+	(version 20260306)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "a0000000-0000-0000-0000-000000000001")
+	(paper "A4")
+	(lib_symbols)
+	(bus (pts (xy 50.8 50.8) (xy 101.6 50.8)) (stroke (width 0) (type default)) (uuid "a0000000-0000-0000-0000-000000000002"))
+	(bus_entry (at 71.12 50.8) (size 2.54 2.54) (stroke (width 0) (type default)) (uuid "a0000000-0000-0000-0000-000000000003"))
+	(bus_entry (at 81.28 50.8) (size 2.54 2.54) (stroke (width 0) (type default)) (uuid "a0000000-0000-0000-0000-000000000004"))
+	(wire (pts (xy 73.66 53.34) (xy 73.66 63.5)) (stroke (width 0) (type default)) (uuid "a0000000-0000-0000-0000-000000000005"))
+	(wire (pts (xy 83.82 53.34) (xy 83.82 63.5)) (stroke (width 0) (type default)) (uuid "a0000000-0000-0000-0000-000000000006"))
+	(label "{USB}" (at 55.88 50.8 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "a0000000-0000-0000-0000-000000000007"))
+	(label "DP" (at 73.66 58.42 90) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "a0000000-0000-0000-0000-000000000008"))
+	(label "DM" (at 83.82 58.42 90) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "a0000000-0000-0000-0000-000000000009"))
+	(sheet_instances (path "/" (page "1")))
+)
+"#;
+
+/// A bus alias written by `set_bus_alias` changes what KiCad's ERC decides:
+/// a net entering a bus labelled `{USB}` is a member of that bus exactly when
+/// the alias defines it.
+#[test]
+#[ignore = "requires kicad-cli; run via e2e workflow"]
+fn bus_alias_decides_kicads_bus_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let schematic = dir.path().join("bus.kicad_sch");
+    std::fs::write(&schematic, ALIAS_BUS_SHEET).unwrap();
+    std::fs::write(
+        dir.path().join("bus.kicad_pro"),
+        r#"{"meta":{"filename":"bus.kicad_pro","version":3}}"#,
+    )
+    .unwrap();
+    let mut mcp = Mcp::spawn(&["sch_drawing", "sch_export"]);
+
+    // The nets KiCad reports as entering the bus without being members of it.
+    let outsiders = |mcp: &mut Mcp| -> Vec<String> {
+        let erc = mcp.ok(
+            "run_erc",
+            json!({ "schematic": s(&schematic), "severity": "info" }),
+        );
+        let mut nets: Vec<String> = erc["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|violation| violation["rule"] == "net_not_bus_member")
+            .map(|violation| {
+                let text = violation["description"].as_str().unwrap();
+                text.split_whitespace().nth(1).unwrap().to_string()
+            })
+            .collect();
+        nets.sort();
+        nets
+    };
+
+    assert_eq!(outsiders(&mut mcp), vec!["/DM", "/DP"], "no alias defined");
+    mcp.ok(
+        "set_bus_alias",
+        json!({ "schematic": s(&schematic), "name": "USB", "members": ["DP"] }),
+    );
+    assert_eq!(outsiders(&mut mcp), vec!["/DM"], "alias USB = DP");
+    mcp.ok(
+        "set_bus_alias",
+        json!({ "schematic": s(&schematic), "name": "USB", "members": ["DP", "DM"] }),
+    );
+    assert!(outsiders(&mut mcp).is_empty(), "alias USB = DP, DM");
+    mcp.ok(
+        "set_bus_alias",
+        json!({ "schematic": s(&schematic), "name": "USB", "members": [] }),
+    );
+    assert_eq!(outsiders(&mut mcp), vec!["/DM", "/DP"], "alias removed");
 }

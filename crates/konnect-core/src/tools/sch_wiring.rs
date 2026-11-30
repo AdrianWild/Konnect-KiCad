@@ -31,7 +31,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "add_wire",
             "Add a wire segment between two points. The wire must be horizontal or vertical. \
-             T-junctions are automatically detected and junction dots inserted.",
+             T-junctions are automatically detected and junction dots inserted. \
+             To remove a wire use delete_schematic_wire.",
             json!({
                 "type": "object",
                 "properties": {
@@ -45,7 +46,8 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "batch_add_wire",
-            "Add multiple wire segments in a single file read/write cycle.",
+            "Add multiple wire segments in a single file read/write cycle. \
+             To remove several wires use batch_delete_schematic_wire.",
             json!({
                 "type": "object",
                 "properties": {

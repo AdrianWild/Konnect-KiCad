@@ -12,8 +12,8 @@ Compatibility notes for removed or narrowed arguments are recorded in
 
 ## Overview
 
-- **24 toolsets** organized into 10 categories
-- **271 registered tools** + **7 always-visible meta-tools** = **278 total**
+- **25 toolsets** organized into 10 categories
+- **288 registered tools** + **7 always-visible meta-tools** = **295 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -28,8 +28,8 @@ and Windows servers do not.
 
 | Tool | Purpose |
 |------|---------|
-| `list_toolboxes` | List all 24 toolsets with category, tool count, and whether each is currently loaded. The LLM's starting point. |
-| `load_toolset` | Load a toolset by name to expose its tools in `tools/list`. Returns the list of tools added. |
+| `list_toolboxes` | List all 25 toolsets with category, tool count, and whether each is currently loaded. The LLM's starting point. |
+| `load_toolset` | Load a toolset by name to expose its tools in `tools/list`. Returns the names of the tools added (their descriptions arrive through `tools/list`; `include_descriptions` repeats them). |
 | `unload_toolset` | Unload a toolset to prune its tools from `tools/list`. Use when switching tasks to keep context small. |
 | `get_active_toolsets` | Return the currently loaded toolsets and how many tools each provides. |
 
@@ -64,7 +64,7 @@ and Windows servers do not.
 |------|-------------|
 | `create_project` | Create a new KiCAD project at the given path. Creates the directory, a blank `.kicad_pro`, empty `.kicad_sch`, and blank `.kicad_pcb`; refuses to replace any existing project file. |
 | `open_project` | List PCB documents open in the running KiCad UI and optionally check a specific `.kicad_pro` or `.kicad_pcb` path over IPC; when KiCad does not answer, `ipc_failure` names why. |
-| `save_project` | Save the currently open PCB board file via KiCAD IPC. Requires KiCAD to be running with IPC enabled. |
+| `save_project` | Save a PCB open in KiCad, via KiCad IPC. With `board`, that exact board in whichever running KiCad holds it; without, the board open in the connected KiCad, named in the reply. |
 | `get_project_info` | Read project metadata from a `.kicad_pro` file. Returns name, schematic/PCB paths, last-modified time, project-file format version, and the generator versions recorded by the sibling design files. |
 | `rename_project` | Rename the `.kicad_pro`/`.kicad_sch`/`.kicad_pcb`/`.kicad_prl` files *and* the internal references that carry the old name. Renaming the files alone makes KiCad treat the design as unannotated, losing every reference designator, because each symbol instance stores `(project "name")`. Supports `dry_run`. |
 | `snapshot_project` | Export the schematic and PCB to PDF as a timestamped snapshot/checkpoint. Useful before major edits. |
@@ -119,8 +119,8 @@ and Windows servers do not.
 
 | Tool | Description |
 |------|-------------|
-| `add_wire` | Add a wire segment (H or V) between two points. T-junctions are auto-detected and junction dots inserted. |
-| `batch_add_wire` | Add multiple wire segments in a single file read/write cycle. |
+| `add_wire` | Add a wire segment (H or V) between two points. T-junctions are auto-detected and junction dots inserted. Remove a wire with `delete_schematic_wire`. |
+| `batch_add_wire` | Add multiple wire segments in a single file read/write cycle. Remove several with `batch_delete_schematic_wire`. |
 | `delete_schematic_wire` | Delete a wire segment by UUID or by matching start/end coordinates, pruning the junction dots it leaves unjustified. |
 | `batch_delete_schematic_wire` | Delete multiple wire segments in a single file read/write cycle, pruning the junction dots they leave unjustified. |
 | `split_wire_at_point` | Split a wire at a given point, creating two segments and a junction. |
@@ -180,10 +180,10 @@ and Windows servers do not.
 | Tool | Description |
 |------|-------------|
 | `batch_connect_to_net` | Connect many pins to a named net by adding labels at each endpoint, oriented away from the symbol body. `stub_length`, `direction` and `label_type` give `connect_to_net`'s stub and label for every pin in the call. Single read → all edits → single write. |
-| `batch_delete` | Delete multiple schematic items (wires, labels, junctions, components) by UUID or reference — single file write. |
+| `batch_delete` | Delete multiple schematic items (wires, labels, junctions, components) by UUID or reference — single file write. Replies with counts and failures; `verbose` lists every affected UUID. |
 | `bulk_move_schematic_components` | Move multiple components by a uniform dx/dy offset in a single atomic write. Junction dots are re-judged, and a no-connect flag travels with the pin it protects. |
 | `batch_edit_schematic_components` | Update fields on multiple schematic components in one atomic write. Set `create_missing: true` to create missing custom fields on every placed unit; built-in fields remain update-only. Per-field `updated_units` and `created_units` report what happened. |
-| `batch_delete_schematic_components` | Delete multiple components by reference designator in a single atomic write. |
+| `batch_delete_schematic_components` | Delete multiple components by reference designator in a single atomic write. Replies with counts and failures; `verbose` lists every affected UUID. |
 | `connect_passthrough` | Add a wire stub and matching net label at a point to route a signal through a region without drawing a full path. Direction defaults to `auto`. |
 | `add_schematic_text` | Add a text annotation (non-net label) to the schematic at a given position. Aligns the text against that position with `justify`, per axis and defaulting to `left bottom` as KiCad does; an omitted axis is centred, and `center` centres both. Takes `bold`, `italic`, `thickness` and `color` for the font. |
 | `get_schematic_layout` | Return component positions and transformed drawing/pin bounds (excluding free text), reporting unresolved geometry; optionally include wires and labels. |
@@ -192,8 +192,8 @@ and Windows servers do not.
 | `batch_place_components` | Place multiple symbols from KiCAD libraries in one write with committed-file readback. Copies each library Value and Footprint unless that entry explicitly overrides it, preserves every saved hierarchy instance, and preflights stale metadata before any placement. Pass explicit references -- there is no auto-numbering; an omitted reference becomes '?' like an eeschema-unannotated symbol, same as `add_schematic_component`. |
 | `batch_connect_pins` | Connect multiple component pin pairs by reference and pin number, in a single file read/write cycle. |
 
-### `sch_drawing` · 5 tools
-**Purpose:** Schematic graphics, text boxes, net-class directive labels, bus aliases, and renaming a net's labels.
+### `sch_drawing` · 6 tools
+**Purpose:** Schematic graphics, text boxes, embedded images, net-class directive labels, bus aliases, and renaming a net's labels.
 **Source:** [`crates/konnect-core/src/tools/sch_drawing.rs`](crates/konnect-core/src/tools/sch_drawing.rs)
 
 | Tool | Description |
@@ -203,9 +203,10 @@ and Windows servers do not.
 | `add_directive_label` | Attach a net-class directive to a wire so its net joins the named net class. The point must lie on a wire of the sheet, or the call is refused. |
 | `set_bus_alias` | Define, replace or remove a bus alias (a named group of signals) in the `.kicad_pro`, where KiCad 10 keeps them. |
 | `rename_schematic_net` | Rename a net on one sheet by renaming every local, global and hierarchical label that names it; refuses when none match and warns when the new name already exists on the sheet. |
+| `add_schematic_image` | Embed a PNG or JPEG in a sheet, centred on `x`,`y` at `scale`; the bytes are stored in the `.kicad_sch` and KiCad plots them in SVG and PDF. Returns the UUID (`batch_delete` removes it) and the size on the sheet, which follows the image's own resolution (300 PPI when it states none). Refuses non-PNG/JPEG content, files over 10 MiB and a non-positive scale. |
 
-### `sch_export` · 11 tools
-**Purpose:** Export schematic to SVG/PDF/PNG/netlist, run ERC, run a SPICE simulation, and synchronize a live PCB.
+### `sch_export` · 12 tools
+**Purpose:** Export schematic to SVG/PDF/DXF/PostScript/PNG/netlist, run ERC, run a SPICE simulation, and synchronize a live PCB.
 **Source:** [`crates/konnect-core/src/tools/sch_export.rs`](crates/konnect-core/src/tools/sch_export.rs)
 
 | Tool | Description |
@@ -215,6 +216,7 @@ and Windows servers do not.
 | `set_visual_baseline` | Capture the current render of a sheet as its visual baseline under the project's `.konnect/baselines/`, recording the source hash and renderer identity. |
 | `compare_visual_baseline` | Re-render at the baseline's width and report pixel drift vs a 2% threshold, with the changed region's bounding box; "no baseline stored" is an explicit result, and a stale-renderer baseline is flagged, never silently trusted. |
 | `export_schematic_pdf` | Export a schematic to PDF using kicad-cli, optionally monochrome, limited to the root sheet, without the drawing sheet or background, with hop-overs, a design `variant` or text `variables`. |
+| `export_schematic_plot` | Plot a schematic to DXF or PostScript using kicad-cli, one file per sheet in `output_dir` (`<stem>.<ext>`, `<stem>-<sheet>.<ext>`), with monochrome, theme, default font, no drawing sheet, hop-overs, a drawing-sheet override, root sheet only (`all_sheets` false), design `variant` and text `variables`; `no_background_color` is PostScript-only and refused for DXF. Every file must be a complete document of its format before any is published; a run that writes none is an error. HPGL is not offered: KiCad 10 no longer plots it. |
 | `generate_netlist` | Generate a netlist from the schematic using kicad-cli: KiCad S-expression or XML, SPICE (flat or subcircuit model), CADSTAR, OrCAD PCB2, PADS or Allegro, optionally for a design `variant`. Reported only when a non-empty file was written. |
 | `export_netlist_summary` | Return a human-readable JSON netlist summary (components, nets, pin counts). Nets come from labels and power symbols. Does not require kicad-cli. |
 | `run_erc` | Run the Electrical Rules Check via kicad-cli and return violations filtered by severity. A report that is not in kicad-cli's ERC shape is an error, never zero violations. |
@@ -260,7 +262,7 @@ and Windows servers do not.
 | `get_board_extents` | Return the box enclosing the board's items, footprint text excluded. Reads the live board where it can (`board_source`); a saved-file answer names what it could not measure, and a live answer names each item class KiCad would not list (tables and generators on KiCad 10). |
 | `get_layer_list` | Return the board's enabled layers: `name`, `display_name` and a `copper` flag, plus the file-backed `id`, `type` and optional `user_name`. IPC-first, so an unsaved stackup change in a live KiCad is visible; `board_source` (`auto`/`live`/`saved`) selects the board state and `sources` names where each part of the answer came from. |
 | `get_board_stackup` | Read the physical stackup of the board KiCad holds open: each layer's type, thickness and material, dielectric εr and loss tangent, the copper finish, impedance control, edge settings, and the board thickness KiCad computes from the stack. `findings` lists unspecified fabrication values and, given `expected`, every value that differs from it. Live only and read-only; changes are made in Board Setup. |
-| `add_layer` | Add a new inner copper or technical layer to the board stack. Rejects a non-canonical layer name — KiCad refuses to open a board containing one. Use the canonical name and pass your own label as its user name. |
+| `add_layer` | Add layers: raise the copper layer count (`copper_layer_count`, or name an inner layer such as `In3.Cu`), or enable a technical or user layer. Live through KiCad's API when the board is open, else a file edit with KiCad 10's layer numbers in KiCad's order. Copper counts are even, so `In1.Cu` on a two-layer board adds In1 and In2. Never removes a layer (KiCad deletes what is on it, with no undo). The physical stackup is not rebuilt, by KiCad or by this; the reply says to open Board Setup > Physical Stackup once. |
 | `set_active_layer` | Return `unsupported_capability` without writing: active layer is editor-session state and the bundled stable KiCad IPC protocol exposes no supported mutation/readback. |
 | `add_board_outline` | Add a rectangular Edge.Cuts outline with sharp or circular rounded corners, identically over IPC and file fallback. Appends — clear the old edges with `delete_graphics` first. |
 | `delete_graphics` | Delete board graphics (lines, rects, arcs, circles, polys, curves, text, textboxes, dimensions) matching a UUID/layer/type filter; `dry_run` lists them instead. |
@@ -319,7 +321,7 @@ and Windows servers do not.
 | `apply_specctra_ses` | Preserve the manifest-bound locked straight tracks and through vias, apply a validated SES through KiCad IPC as one undo transaction, verify post-commit IPC read-back, create a separate candidate board, and report direct KiCad DRC evidence (including whether it is clean). |
 | `add_copper_pour` | Alias of `add_zone`, kept for compatibility: same arguments, same defaults, same IPC-first behaviour. (Its `min_width` default was 0.25 and is now 0.2, matching `add_zone` and KiCad.) |
 | `delete_trace` | Delete one observed trace segment by UUID via KiCad IPC. Refuses non-trace or stale UUIDs before deletion, targets the requested board, and reports the observed preimage only after readback proves the segment is absent. |
-| `query_traces` | List trace segments on the board, optionally filtered by net and/or layer. |
+| `query_traces` | List trace segments on the board open in KiCad, optionally filtered by net and/or layer: at most `limit` (default 100) from `offset`, with the total that matched and a count per layer. |
 | `query_vias` | List vias on the live board, optionally by net: UUID, net, position, drill and pad diameter, via type and layer span. Read-only. |
 | `delete_via` | Delete one observed via by UUID via KiCad IPC. Refuses non-via or stale UUIDs before deletion and reports the preimage only after read-back proves the via is absent. |
 | `get_net_lengths` | Per-net routed copper on the live board: total length (segments plus arcs along the arc), segment/arc/via counts and layers used. A net named explicitly is reported even at zero length. Read-only. |
@@ -330,8 +332,8 @@ and Windows servers do not.
 | `assign_net_to_class` | Assign a net to an existing netclass via a `netclass_patterns` entry in the `.kicad_pro`; reassigning moves the entry. |
 | `route_differential_pair` | Route a differential pair (two parallel traces with a specified gap). |
 
-### `pcb_zones` · 4 tools
-**Purpose:** Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts). `add_zone` itself is in `pcb_board`.
+### `pcb_zones` · 6 tools
+**Purpose:** Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts); fan surface-mount pads out to their plane; add or remove teardrops (closed board). `add_zone` itself is in `pcb_board`.
 **Source:** [`crates/konnect-core/src/tools/pcb_zones.rs`](crates/konnect-core/src/tools/pcb_zones.rs)
 
 | Tool | Description |
@@ -340,6 +342,21 @@ and Windows servers do not.
 | `add_rule_area` | Add a rule area (keepout): a polygon on one or more copper layers that prohibits tracks, vias, pads, copper pours and/or footprints. At least one prohibition is required. Returned as KiCad reported it back. |
 | `edit_zone` | Change an existing zone in place by UUID: name, priority, outline and, for a copper pour, clearance and minimum width. A pour is refilled; the zone is read back and compared with the request. |
 | `delete_zone` | Delete one observed zone (copper pour or rule area) by UUID via KiCad IPC, proven before and after. |
+| `fanout_plane_pads` | Join every surface-mount pad of the named plane nets that is not yet connected: a short track and a through via at the nearest clear spot inside the board outline (cutouts respected), outward from the footprint first, clear of every other net's pads, tracks and vias, and on the plane's main filled copper as KiCad last filled it (refill first if stale; islands cut off from the plane do not count). Optional smaller fallback via and via-in-pad for crowded connectors. Pads with no room are listed with the reason. One undo step; `dry_run` lists the vias first. |
+| `set_teardrops` | Add or remove teardrops on a closed board, built by KiCad itself: switches KiCad's teardrop settings on (or off) for the chosen pads and vias with KiCad's Python, then has kicad-cli refill the zones, which runs KiCad's teardrop generator and DRC, and writes the result back only if the board did not change meanwhile. KiCad keeps them current on every later refill. Refuses a board open in KiCad, whose API cannot set this. |
+
+
+### `pcb_annotation` · 5 tools
+**Purpose:** Dimensions, barcodes (QR, Micro QR, Data Matrix, Code 39/128) and groups on the live board: add, list, delete or dissolve.
+**Source:** [`crates/konnect-core/src/tools/pcb_annotation.rs`](crates/konnect-core/src/tools/pcb_annotation.rs)
+
+| Tool | Description |
+|------|-------------|
+| `add_dimension` | Add an aligned, orthogonal, leader, centre-mark or radial dimension on the live board. KiCad measures it and the reply gives the text KiCad drew (or the leader's own text). Units, precision, prefix/suffix, layer, text size. One undo step. |
+| `add_barcode` | Add a QR, Micro QR, Data Matrix, Code 39 or Code 128 barcode on the live board. Checks what Code 39 can carry; 2-D codes are square by default. KiCad keeps 1 mm of clearance around it in DRC. One undo step. |
+| `group_board_items` | Group board items by UUID so they select and move together. Refuses UUIDs not on the board and items already in a group, before anything changes; reads the group back. |
+| `query_board_annotations` | List dimensions (kind, layer, text), barcodes (kind, text, layer, position) and groups (name, members) with UUIDs. Read-only. |
+| `delete_board_annotation` | Delete dimensions and barcodes, or dissolve groups (members stay), by UUID. Refuses anything that is not a dimension, barcode or group of this board; proves by readback that only those items went. |
 
 ### `placement` · 5 tools
 **Purpose:** Placement quality and automation — score, plan decoupling rows, plan BGA fanouts; every plan reports its own before/after score.
@@ -392,7 +409,7 @@ and Windows servers do not.
 | Tool | Description |
 |------|-------------|
 | `create_footprint` | Create a new footprint (`.kicad_mod`) file from a pad layout description. |
-| `edit_footprint_pad` | Atomically edit or renumber matching pads, including valid circle/rect/oval/roundrect shape transitions, independent dimensions, and the pad's zone connection override. |
+| `edit_footprint_pad` | Atomically edit or renumber matching pads, including shape transitions among circle/rect/oval/roundrect, chamfered rectangle (`chamfer_ratio`, `chamfer_corners`, `roundrect_rratio`) and custom pad (`anchor_shape`, `custom_clearance`, `primitives` polygons), independent dimensions, and the pad's zone connection override. A chamfered or custom pad's parameters change in place without `shape`; arguments the pad's shape cannot take are refused. Edited pads' shapes are read back from the saved file. |
 | `set_footprint_graphics` | Atomically append, replace, or delete line, arc, rectangle, circle, and polygon primitives on one footprint layer. Replacement/deletion preserves unrelated source and rejects graphics referenced by a group. |
 | `set_footprint_metadata` | Atomically replace a footprint description, tags, or supported attributes while preserving unrelated source. Empty tags or attributes remove their block. |
 | `set_footprint_models` | Atomically append, replace, or delete one or more top-level 3D model blocks with optional offset, scale, and rotation transforms. |
@@ -413,24 +430,30 @@ and Windows servers do not.
 
 ---
 
-### `library_edit` · 5 tools
-**Purpose:** Edit existing library parts: delete a footprint, add or remove a pad, edit a symbol's properties, copy a symbol between libraries.
-**Source:** [`crates/konnect-core/src/tools/library_edit.rs`](crates/konnect-core/src/tools/library_edit.rs)
+### `library_edit` · 11 tools
+**Purpose:** Edit existing library parts: delete a footprint, add or remove a pad (including chamfered and custom shapes), edit a symbol's properties, add/edit/remove its pins, list/add/remove its body graphics, copy a symbol between libraries.
+**Source:** [`crates/konnect-core/src/tools/library_edit.rs`](crates/konnect-core/src/tools/library_edit.rs), [`crates/konnect-core/src/tools/library_symbol_edit.rs`](crates/konnect-core/src/tools/library_symbol_edit.rs)
 
 | Tool | Description |
 |------|-------------|
 | `delete_footprint` | Delete one `.kicad_mod` from a footprint library; the file must parse as a footprint. |
-| `add_footprint_pad` | Add one pad to an existing footprint, with optional fabrication property (test point, fiducial, heatsink, castellated, BGA) and per-pad solder-mask and paste margins. A duplicate pad number is refused unless allowed. |
+| `add_footprint_pad` | Add one pad to an existing footprint, with optional fabrication property (test point, fiducial, heatsink, castellated, BGA) and per-pad solder-mask and paste margins. Shapes include a chamfered rectangle (`chamfer_ratio`, `chamfer_corners`) and a custom pad (`anchor_shape` plus `primitives` polygons). A duplicate pad number, shape arguments on the wrong shape, and a chamfer without corners or custom pad without polygons are refused; the shape is read back from the saved file. |
 | `delete_footprint_pad` | Remove a pad by number; several pads sharing the number are refused unless `match_all`. |
 | `edit_symbol_properties` | Edit an existing symbol's reference prefix, value, footprint, datasheet, description, keywords and footprint filters without touching pins or graphics. |
 | `copy_symbol` | Copy a symbol into another library, optionally renamed (unit sub-symbols follow); a derived symbol brings its parent. A name the target already defines is refused. |
+| `add_symbol_pin` | Add a pin to an existing symbol: number, name, electrical type, style, position, direction, length, hidden, name/number text size, unit and body style. Refuses a derived (`extends`) symbol, an unknown unit or body style, an unnamed unit on a multi-unit symbol, and a duplicate number unless allowed. |
+| `edit_symbol_pin` | Edit a pin found by number (and unit/body style where needed): any pin attribute, a new number, or a move to another unit/body style. Several matches are refused with the candidates unless `match_all`; duplicates and derived symbols are refused. |
+| `delete_symbol_pin` | Remove a pin found by number (and unit/body style where needed); several matches are refused with the candidates unless `match_all`. |
+| `list_symbol_graphics` | List a symbol's body graphics and pins per unit and body style, each graphic with the `graphic_index`, type, geometry, stroke and fill that `delete_symbol_graphic` addresses. |
+| `add_symbol_graphic` | Add a line, polyline, rectangle, circle, arc or text to a unit/body style, with stroke width and fill (none, outline, background or colour). Fields the type does not take and degenerate geometry are refused. |
+| `delete_symbol_graphic` | Remove a graphic by unit, body style and `graphic_index`; its `type` must match, so a stale index is refused. |
 
 ---
 
 ## Integration
 
-### `integration` · 9 tools
-**Purpose:** JLCPCB parts database, local Freerouting MCP routing, datasheet URLs.
+### `integration` · 11 tools
+**Purpose:** JLCPCB parts database, datasheet URLs, and autorouting for any board: DSN export with KiCad's own exporter, local Freerouting, session import onto the live board.
 **Source:** [`crates/konnect-core/src/tools/integration.rs`](crates/konnect-core/src/tools/integration.rs)
 
 | Tool | Description |
@@ -444,6 +467,8 @@ and Windows servers do not.
 | `get_datasheet_url` | Retrieve the datasheet URL for a component by MPN or LCSC ID — from the local JLCPCB catalog first, falling back to the LCSC API. |
 | `check_freerouting` | Locate a Freerouting installation, including KiCad PCM plugin directories, then report `engine_found`, `native_mcp_available`, and `bridge_available` as separate observed facts. |
 | `route_specctra_dsn` | Route a DSN through the discovered local Freerouting JAR's native headless MCP server and create a new SES without cloud upload or replacement. The owned unauthenticated service is loopback-only; its child is reaped on every exit path. |
+| `export_board_dsn` | Export a Specctra DSN of any board: any layer count, parts on both sides, curved outlines and cutouts, zones as planes, existing routing (locked routing fixed). `exporter: kicad` runs KiCad's own exporter through KiCad's Python on a private copy (live board with unsaved edits, or the saved file, with the `.kicad_pro` for net classes); `exporter: konnect` writes it from KiCad's live data (exact pad copper from KiCad, round pads as circles), which works on KiCad 11; `auto` picks KiCad's when its Python is there. `unrouted_nets` leaves plane nets out of the routing job. |
+| `import_specctra_session` | Import any Specctra `.ses` onto the board open in KiCad in one undo step, without a manifest. Never moves a footprint; skips routing already on the board and the fixed wiring Freerouting writes back; refuses before changing anything when a net or layer is missing or the routing does not land on the board's pads. `mode: replace` first removes unlocked routing the session no longer contains, on the nets it routes. Reports the narrowest new track. |
 
 Migration from the former `autoroute` tool: use `export_specctra_dsn`,
 `route_specctra_dsn`, then `plan_specctra_ses_import` / `apply_specctra_ses`.

@@ -282,47 +282,65 @@ where
     T: Send + 'static,
     F: FnOnce(&konnect_ipc::client::KiCadIpcClient) -> anyhow::Result<T> + Send + 'static,
 {
-    Ok(
-        match live_board::observe(ctx, board_path, move |client, _| f(client)).await? {
-            LiveBoard::Answered(value) => BoardWrite::Ipc(value),
-            LiveBoard::Recovered(message) => {
-                BoardWrite::Refused(crate::tools::ipc_recovered_result(&message))
-            }
-            LiveBoard::Uncertain(message) => {
-                BoardWrite::Refused(crate::tools::ipc_uncertain_result(&message))
-            }
-            // An endpoint that served no board is mapped exactly as a
-            // rejection, which is what it was before those cases had names —
-            // `observed_live` and `absence` deliberately unread here. Whether
-            // a write should instead treat a proven-absent editor as
-            // permission is #577's question, not this one's.
-            LiveBoard::Rejected(message) | LiveBoard::Unserved { message, .. } => {
-                BoardWrite::Refused(CallToolResult::error(format!(
-                    "KiCAD rejected the {what} over IPC: {message}. \
+    attempt_ipc_write_in(ctx, board_path, what, move |client, _| f(client)).await
+}
+
+/// [`attempt_ipc_write`], handing the operation the exact document KiCad
+/// resolved for the board.
+pub(crate) async fn attempt_ipc_write_in<T, F>(
+    ctx: &ToolContext,
+    board_path: &std::path::Path,
+    what: &str,
+    f: F,
+) -> anyhow::Result<BoardWrite<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(
+            &konnect_ipc::client::KiCadIpcClient,
+            konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
+        ) -> anyhow::Result<T>
+        + Send
+        + 'static,
+{
+    Ok(match live_board::observe(ctx, board_path, f).await? {
+        LiveBoard::Answered(value) => BoardWrite::Ipc(value),
+        LiveBoard::Recovered(message) => {
+            BoardWrite::Refused(crate::tools::ipc_recovered_result(&message))
+        }
+        LiveBoard::Uncertain(message) => {
+            BoardWrite::Refused(crate::tools::ipc_uncertain_result(&message))
+        }
+        // An endpoint that served no board is mapped exactly as a
+        // rejection, which is what it was before those cases had names —
+        // `observed_live` and `absence` deliberately unread here. Whether
+        // a write should instead treat a proven-absent editor as
+        // permission is #577's question, not this one's.
+        LiveBoard::Rejected(message) | LiveBoard::Unserved { message, .. } => {
+            BoardWrite::Refused(CallToolResult::error(format!(
+                "KiCAD rejected the {what} over IPC: {message}. \
                  The board file was not modified — KiCAD is reachable and may hold this \
                  board open, so editing the file directly could be silently overwritten."
-                )))
-            }
-            LiveBoard::NotOpen { message, .. } => BoardWrite::File(NoLiveBoard::NotOpen(message)),
-            LiveBoard::Unresolved(error) => {
-                BoardWrite::Refused(crate::tools::ipc_target_error_result(&error))
-            }
-            // A lock outranks the never-reached verdict: it is persistent evidence
-            // that an editor may hold newer state even where no IPC session ever did.
-            LiveBoard::NeverReached(_) => match board_lock_refusal(board_path) {
-                Some(refusal) => BoardWrite::Refused(refusal),
-                None => BoardWrite::File(NoLiveBoard::Unreachable),
-            },
-            // A lock outranks this verdict too, but only when the transport is
-            // what went away: it is then the more specific evidence, and
-            // `reason` is machine-readable, so which one a client sees must not
-            // depend on how the arms were folded.
-            LiveBoard::LostAfterObservation {
-                situation,
-                ipc_unreachable,
-            } => BoardWrite::Refused(lost_board_refusal(board_path, situation, ipc_unreachable)),
+            )))
+        }
+        LiveBoard::NotOpen { message, .. } => BoardWrite::File(NoLiveBoard::NotOpen(message)),
+        LiveBoard::Unresolved(error) => {
+            BoardWrite::Refused(crate::tools::ipc_target_error_result(&error))
+        }
+        // A lock outranks the never-reached verdict: it is persistent evidence
+        // that an editor may hold newer state even where no IPC session ever did.
+        LiveBoard::NeverReached(_) => match board_lock_refusal(board_path) {
+            Some(refusal) => BoardWrite::Refused(refusal),
+            None => BoardWrite::File(NoLiveBoard::Unreachable),
         },
-    )
+        // A lock outranks this verdict too, but only when the transport is
+        // what went away: it is then the more specific evidence, and
+        // `reason` is machine-readable, so which one a client sees must not
+        // depend on how the arms were folded.
+        LiveBoard::LostAfterObservation {
+            situation,
+            ipc_unreachable,
+        } => BoardWrite::Refused(lost_board_refusal(board_path, situation, ipc_unreachable)),
+    })
 }
 
 /// A board observed live and now out of reach. When the transport is what
@@ -1141,19 +1159,28 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "add_layer",
-            "Add a new inner copper or technical layer to the board layer stack.",
+            "Add layers to a board: raise the copper layer count ('copper_layer_count', or \
+             name an inner layer such as 'In3.Cu'), or enable a technical or user layer \
+             ('layer_name', e.g. 'User.3'). On a board open in KiCad the change is made live \
+             through KiCad's API; otherwise the file is edited with KiCad 10's layer numbers. \
+             KiCad boards have an even copper count, so In1.Cu on a two-layer board adds In1.Cu \
+             and In2.Cu. Never removes a layer: KiCad deletes everything on a removed layer, \
+             with no undo, so lowering the count is refused (use Board Setup). The physical \
+             stackup (thicknesses, dielectrics) is not rebuilt; KiCad does that when Board \
+             Setup > Physical Stackup is opened, and the reply says so.",
             json!({
                 "type": "object",
                 "properties": {
                     "board":       { "type": "string" },
-                    "layer_name":  { "type": "string", "description": "KiCAD layer name (e.g. 'In1.Cu')" },
-                    "layer_type":  { "type": "string", "description": "Type: 'signal', 'power', 'mixed', 'jumper'", "default": "signal" }
+                    "layer_name":  { "type": "string", "description": "A KiCad layer name: 'In3.Cu', 'User.3', 'F.Adhes', ... To label it, add the canonical layer and rename it in KiCad." },
+                    "copper_layer_count": { "type": "integer", "minimum": 2, "maximum": 32, "description": "Total copper layers wanted (even). Must not be lower than the board's." },
+                    "layer_type":  { "type": "string", "description": "For new copper layers in a closed board file: 'signal', 'power', 'mixed' or 'jumper'", "default": "signal" }
                 },
-                "required": ["board", "layer_name"]
+                "required": ["board"]
             }),
             |args, ctx| async move { handle_add_layer(args, ctx).await }
         )
-        .with_board_access(crate::tools::BoardAccess::ClosedBoardOnly),
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "set_active_layer",
             "Request an editor active-layer change. The bundled stable KiCad IPC protocol does not expose this editor-session operation, so this tool currently returns unsupported_capability without modifying the board file. It never writes an (active_layer ...) token because KiCad 10 board files do not support one.",
@@ -1969,85 +1996,386 @@ async fn handle_get_layer_list(
     ))
 }
 
+/// What `add_layer` was asked for, resolved against nothing yet.
+#[derive(Debug, Clone, PartialEq)]
+struct LayerRequest {
+    /// Copper layers wanted in total; `None` when only a non-copper layer
+    /// was named.
+    copper_count: Option<u32>,
+    /// A non-copper layer to enable.
+    other_layer: Option<String>,
+}
+
+fn layer_request(args: &serde_json::Value) -> Result<LayerRequest, CallToolResult> {
+    let name = args["layer_name"].as_str().map(str::to_string);
+    let count =
+        match args.get("copper_layer_count") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match value.as_u64() {
+                Some(count) if (2..=32).contains(&count) && count % 2 == 0 => Some(count as u32),
+                _ => return Err(crate::tools::invalid_arg(
+                    "copper_layer_count",
+                    "must be an even number from 2 to 32: KiCad boards have an even copper count",
+                )),
+            },
+        };
+    let mut request = LayerRequest {
+        copper_count: count,
+        other_layer: None,
+    };
+    match name {
+        None if count.is_none() => {
+            return Err(crate::tools::invalid_arg(
+                "layer_name",
+                "give layer_name, copper_layer_count, or both",
+            ))
+        }
+        None => {}
+        Some(name) => {
+            if konnect_sexp::layers::layer_id(&name).is_none() {
+                return Err(crate::tools::invalid_arg(
+                    "layer_name",
+                    &format!(
+                        "'{name}' is not a KiCad layer name, and a board containing one cannot \
+                         be opened. Names are fixed: F.Cu, B.Cu, In1.Cu..In30.Cu, User.1..User.45 \
+                         and the technical layers (Edge.Cuts, F.Mask, ...). To label a layer, add \
+                         the canonical one and rename it in KiCad."
+                    ),
+                ));
+            }
+            if konnect_sexp::layers::is_copper_name(&name) {
+                let needed = match name
+                    .strip_prefix("In")
+                    .and_then(|rest| rest.strip_suffix(".Cu"))
+                    .and_then(|n| n.parse::<u32>().ok())
+                {
+                    // Inner layer N needs N + 2 copper layers, rounded up to even.
+                    Some(n) => (n + 2).div_ceil(2) * 2,
+                    None => 2,
+                };
+                request.copper_count = Some(request.copper_count.map_or(needed, |c| c.max(needed)));
+            } else {
+                request.other_layer = Some(name);
+            }
+        }
+    }
+    Ok(request)
+}
+
+fn inner_names(from_count: u32, to_count: u32) -> Vec<String> {
+    (from_count.max(2) - 1..to_count - 1)
+        .map(|n| format!("In{n}.Cu"))
+        .collect()
+}
+
 async fn handle_add_layer(
     args: &serde_json::Value,
-    _ctx: &ToolContext,
+    ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let board_path = get_path(args, "board")?;
-    let layer_name = match require_str(args, "layer_name") {
-        Ok(v) => v.to_string(),
-        Err(e) => return Ok(e),
+    let request = match layer_request(args) {
+        Ok(request) => request,
+        Err(refusal) => return Ok(refusal),
     };
-    let layer_type = args["layer_type"].as_str().unwrap_or("signal");
+    let layer_type = args["layer_type"].as_str().unwrap_or("signal").to_string();
+    if !["signal", "power", "mixed", "jumper"].contains(&layer_type.as_str()) {
+        return Ok(crate::tools::invalid_arg(
+            "layer_type",
+            "must be 'signal', 'power', 'mixed' or 'jumper'",
+        ));
+    }
+    const STACKUP_NOTE: &str = "The physical stackup (thicknesses, dielectrics) still describes \
+        the old layer count. KiCad rebuilds it when Board Setup > Physical Stackup is opened; \
+        do that once before fabrication outputs.";
 
-    // Fail closed on a name KiCad does not define. The layer set is closed, and
-    // a board carrying an unknown name does not open at all — so writing one
-    // returns success and hands back a file the user cannot load. Verified
-    // against KiCAD 10: `(53 "User.8" user)` loads, `(53 "TestLayer" user)` is
-    // refused with "Failed to load board".
-    if !konnect_sexp::layers::is_canonical_name(&layer_name) {
-        return Ok(CallToolResult::error(format!(
-            "'{layer_name}' is not a KiCAD layer name, and a board containing one \
-             cannot be opened. Names are fixed: F.Cu, B.Cu, In1.Cu..In30.Cu, \
-             User.1..User.45, and the technical layers (Edge.Cuts, F.Mask, …). \
-             To give a layer your own label, add the canonical layer and set its \
-             user name — `(53 \"User.8\" user \"{layer_name}\")`."
-        )));
+    let live_request = request.clone();
+    let write = attempt_ipc_write_in(ctx, &board_path, "layer change", move |client, document| {
+        use konnect_ipc::gen::kiapi::board::types::BoardLayer;
+        let before = client.get_enabled_layers_in(document.clone())?;
+        let target = live_request
+            .copper_count
+            .unwrap_or(before.copper_layer_count)
+            .max(2);
+        if target < before.copper_layer_count {
+            anyhow::bail!(
+                "the board has {} copper layers; lowering that to {target} would delete \
+                 everything on the removed layers with no undo, so it is refused. Use Board Setup",
+                before.copper_layer_count
+            );
+        }
+        // Every enabled layer goes back in the request: one left out would be
+        // disabled, and KiCad deletes what is on a disabled layer. A layer this
+        // build cannot name is therefore a refusal, not a quiet omission.
+        let mut others = Vec::new();
+        for layer in before
+            .layers
+            .iter()
+            .filter(|layer| !konnect_sexp::layers::is_copper_name(&layer.name))
+        {
+            match BoardLayer::try_from(layer.id) {
+                Ok(known) if known != BoardLayer::BlUndefined => others.push(known),
+                _ => anyhow::bail!(
+                    "KiCad reports an enabled layer (id {}) this Konnect build does not know; \
+                     changing the layer set could disable it and delete its contents, so \
+                     nothing was changed",
+                    layer.id
+                ),
+            }
+        }
+        let mut added = inner_names(before.copper_layer_count, target);
+        if let Some(name) = &live_request.other_layer {
+            let layer = konnect_ipc::builders::try_layer_from_name(name)?;
+            if !others.contains(&layer) {
+                others.push(layer);
+                added.push(name.clone());
+            }
+        }
+        if added.is_empty() {
+            return Ok((before.copper_layer_count, added, before));
+        }
+        let after = client.set_enabled_layers_in(document, target, others)?;
+        if after.copper_layer_count != target {
+            anyhow::bail!(
+                "KiCad reports {} copper layers after being asked for {target}",
+                after.copper_layer_count
+            );
+        }
+        if let Some(name) = &live_request.other_layer {
+            if !after.layers.iter().any(|layer| &layer.name == name) {
+                anyhow::bail!("KiCad did not enable {name}");
+            }
+        }
+        Ok((target, added, after))
+    })
+    .await?;
+
+    match write {
+        BoardWrite::Ipc((count, added, _after)) => {
+            let unchanged = added.is_empty();
+            Ok(CallToolResult::json(&json!({
+                "source": "ipc",
+                "added_layers": added,
+                "copper_layer_count": count,
+                "changed": !unchanged,
+                "note": if unchanged { "Every requested layer was already enabled" } else { STACKUP_NOTE },
+            })))
+        }
+        BoardWrite::Refused(refusal) => Ok(refusal),
+        BoardWrite::File(why) => {
+            add_layers_to_file(&board_path, &request, &layer_type, &why, STACKUP_NOTE)
+        }
+    }
+}
+
+/// The closed-board path: write the new `(layers ...)` entries with KiCad 10's
+/// numbers, in KiCad's order (copper before B.Cu, other layers last).
+fn add_layers_to_file(
+    board_path: &std::path::Path,
+    request: &LayerRequest,
+    layer_type: &str,
+    why: &NoLiveBoard,
+    stackup_note: &str,
+) -> anyhow::Result<CallToolResult> {
+    let content = konnect_sexp::read_consistent(board_path)?;
+    let expected = content.clone();
+    let tree = parse_sexp(&content)?;
+    let existing = konnect_sexp::layers::layers(&tree);
+    let copper_now = existing.iter().filter(|layer| layer.is_copper()).count() as u32;
+    let target = request.copper_count.unwrap_or(copper_now);
+    if target < copper_now {
+        return Ok(crate::tools::invalid_arg(
+            "copper_layer_count",
+            &format!(
+                "the board has {copper_now} copper layers; lowering the count would delete \
+                 everything on the removed layers, so it is refused. Use Board Setup"
+            ),
+        ));
+    }
+    let present = |name: &str| existing.iter().any(|layer| layer.name == name);
+    let new_copper = inner_names(copper_now, target)
+        .into_iter()
+        .filter(|name| !present(name))
+        .collect::<Vec<_>>();
+    let new_other = request
+        .other_layer
+        .as_ref()
+        .filter(|name| !present(name))
+        .cloned();
+    if new_copper.is_empty() && new_other.is_none() {
+        return Ok(CallToolResult::json(&json!({
+            "source": "file",
+            "added_layers": [],
+            "copper_layer_count": copper_now,
+            "changed": false,
+            "note": "Every requested layer was already in the board"
+        })));
     }
 
-    let content = std::fs::read_to_string(&board_path)?;
-
-    // Find the (layers ...) block and insert before its closing paren
-    let layers_pos = match content.find("(layers") {
-        Some(p) => p,
-        None => return Ok(CallToolResult::error("No (layers) section found")),
+    let Some(layers_pos) = content.find("(layers") else {
+        return Ok(CallToolResult::error("No (layers) section found"));
     };
-
-    // Determine the next available inner copper ID (first unused ID in 1-30 range).
-    // The ids have to be read by shape — see konnect_sexp::layers. Reading them
-    // with find_all("") returned nothing, so every call allocated id 1 and
-    // duplicated In1.Cu on any board that already had an inner layer.
-    let tree = parse_sexp(&content)?;
-    let used_ids: std::collections::HashSet<i32> = konnect_sexp::layers::layers(&tree)
-        .iter()
-        .map(|l| l.id)
-        .collect();
-    let new_id = match (1..=30).find(|id| !used_ids.contains(id)) {
-        Some(id) => id,
-        None => {
-            return Ok(CallToolResult::error(
-                "No free inner copper layer id: 1-30 are all in use",
-            ))
-        }
+    let Some(close) = close_of_block(&content, layers_pos) else {
+        return Ok(CallToolResult::error(
+            "Unbalanced (layers) block; refusing to write",
+        ));
     };
-
-    // Close of the layers block, by paren balance. The previous probe looked for
-    // a literal "\n  )", which a tab-indented KiCad 10 file never contains; the
-    // fallback then found the first ')' in the block — the close of the *first
-    // layer entry* — and the new layer was written inside it.
-    let close = match close_of_block(&content, layers_pos) {
-        Some(p) => p,
-        None => {
-            return Ok(CallToolResult::error(
-                "Unbalanced (layers) block; refusing to write",
-            ))
-        }
+    let newline = if content[layers_pos..close].contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
     };
-    // Insert after the last entry rather than immediately before the close, so
-    // the newline and indent that already sit in front of `)` stay in front of
-    // it and the block keeps KiCad's own layout.
-    let insert_pos = content[..close].trim_end().len();
-
-    // Match whatever the file already indents entries with, rather than
-    // hardcoding spaces into a file that may be tab-indented.
     let indent = entry_indent(&content, layers_pos).unwrap_or_else(|| "    ".to_string());
-    let new_layer = format!("\n{indent}({new_id} \"{layer_name}\" {layer_type})");
-    let new_content = apply_edits(content, vec![SexpEdit::insert(insert_pos, new_layer)]);
-    write_atomic(&board_path, &new_content)?;
+    let entry = |name: &str, kind: &str| {
+        let id = konnect_sexp::layers::layer_id(name).expect("validated name");
+        format!("{newline}{indent}({id} \"{name}\" {kind})")
+    };
+    let mut edits = Vec::new();
+    if !new_copper.is_empty() {
+        // Before B.Cu's entry, where KiCad keeps inner layers.
+        let block = &content[layers_pos..close];
+        let b_cu = block
+            .find("\"B.Cu\"")
+            .and_then(|offset| block[..offset].rfind('('))
+            .map(|open| layers_pos + open);
+        let at = match b_cu {
+            Some(open) => content[..open].trim_end().len(),
+            None => content[..close].trim_end().len(),
+        };
+        let text = new_copper
+            .iter()
+            .map(|name| entry(name, layer_type))
+            .collect::<String>();
+        edits.push(SexpEdit::insert(at, text));
+    }
+    if let Some(name) = &new_other {
+        edits.push(SexpEdit::insert(
+            content[..close].trim_end().len(),
+            entry(name, "user"),
+        ));
+    }
+    let new_content = apply_edits(content, edits);
+    // Written only if no other writer changed the board since it was read.
+    konnect_sexp::write_atomic_if_unchanged(board_path, &expected, &new_content)?;
 
+    let mut added = new_copper;
+    added.extend(new_other);
     Ok(CallToolResult::json(&json!({
-        "added_layer": layer_name, "id": new_id, "type": layer_type
+        "source": "file",
+        "added_layers": added,
+        "copper_layer_count": target,
+        "changed": true,
+        "note": stackup_note,
+        "fallback_reason": why.evidence(),
     })))
+}
+
+#[cfg(test)]
+mod add_layer_tests {
+    use super::*;
+
+    fn request(args: serde_json::Value) -> LayerRequest {
+        layer_request(&args).unwrap()
+    }
+
+    #[test]
+    fn naming_an_inner_layer_asks_for_an_even_copper_count() {
+        assert_eq!(
+            request(json!({"layer_name": "In1.Cu"})).copper_count,
+            Some(4)
+        );
+        assert_eq!(
+            request(json!({"layer_name": "In2.Cu"})).copper_count,
+            Some(4)
+        );
+        assert_eq!(
+            request(json!({"layer_name": "In3.Cu"})).copper_count,
+            Some(6)
+        );
+        assert_eq!(
+            request(json!({"layer_name": "User.3"}))
+                .other_layer
+                .as_deref(),
+            Some("User.3")
+        );
+        assert!(layer_request(&json!({"copper_layer_count": 5})).is_err());
+        assert!(layer_request(&json!({"layer_name": "Top"})).is_err());
+        assert!(layer_request(&json!({})).is_err());
+        assert_eq!(inner_names(2, 6), ["In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu"]);
+        assert_eq!(inner_names(4, 6), ["In3.Cu", "In4.Cu"]);
+        assert!(inner_names(4, 4).is_empty());
+    }
+
+    fn ctx() -> ToolContext {
+        crate::tools::pcb_board::mounting_hole_tests::ctx_with_ipc(String::new())
+    }
+
+    fn two_layer_board(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("two.kicad_pcb");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../konnect-sexp/tests/fixtures/pic_programmer.kicad_pcb"
+            ),
+            &path,
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_closed_board_gets_kicad_10_layer_numbers_in_kicads_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = two_layer_board(dir.path());
+        let result = handle_add_layer(
+            &json!({"board": board, "layer_name": "In2.Cu", "layer_type": "power"}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{result:?}");
+        let saved = std::fs::read_to_string(&board).unwrap();
+        let in1 = saved.find("(4 \"In1.Cu\" power)").expect("In1.Cu as 4");
+        let in2 = saved.find("(6 \"In2.Cu\" power)").expect("In2.Cu as 6");
+        let b_cu = saved.find("\"B.Cu\" signal").unwrap();
+        assert!(in1 < in2 && in2 < b_cu, "inner layers sit before B.Cu");
+        assert!(
+            saved.contains("(6 \"In2.Cu\" power)\r\n"),
+            "keeps the file's CRLF line ends"
+        );
+        let tree = parse_sexp(&saved).unwrap();
+        assert_eq!(konnect_sexp::layers::copper_layer_count(&tree), 4);
+
+        // A user layer goes at the end with its own number, and asking again
+        // changes nothing.
+        let result = handle_add_layer(&json!({"board": board, "layer_name": "User.3"}), &ctx())
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{result:?}");
+        assert!(std::fs::read_to_string(&board)
+            .unwrap()
+            .contains("(43 \"User.3\" user)"));
+        let before = std::fs::read_to_string(&board).unwrap();
+        let again = handle_add_layer(&json!({"board": board, "copper_layer_count": 4}), &ctx())
+            .await
+            .unwrap();
+        assert!(!again.is_error);
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn lowering_the_copper_count_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = two_layer_board(dir.path());
+        handle_add_layer(&json!({"board": board, "copper_layer_count": 6}), &ctx())
+            .await
+            .unwrap();
+        let before = std::fs::read_to_string(&board).unwrap();
+        let result = handle_add_layer(&json!({"board": board, "copper_layer_count": 4}), &ctx())
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), before);
+    }
 }
 
 async fn handle_set_active_layer(
@@ -2709,7 +3037,6 @@ fn zone_extras(
     args: &serde_json::Value,
     primary_layer: &str,
 ) -> Result<builders::ZoneExtras, CallToolResult> {
-    use crate::tools::invalid_arg;
     let positive = |field: &str| -> Result<Option<f64>, CallToolResult> {
         match args.get(field) {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -2717,7 +3044,7 @@ fn zone_extras(
                 .as_f64()
                 .filter(|number| number.is_finite() && *number > 0.0)
                 .map(Some)
-                .ok_or_else(|| invalid_arg(field, "expected a positive number")),
+                .ok_or_else(|| crate::tools::invalid_arg(field, "expected a positive number")),
         }
     };
     let mut extras = builders::ZoneExtras::default();
@@ -2726,19 +3053,19 @@ fn zone_extras(
         Some(serde_json::Value::Array(items)) => {
             for item in items {
                 let Some(name) = item.as_str() else {
-                    return Err(invalid_arg(
+                    return Err(crate::tools::invalid_arg(
                         "additional_layers",
                         "every entry must be a layer name string",
                     ));
                 };
                 if !name.ends_with(".Cu") || builders::try_layer_from_name(name).is_err() {
-                    return Err(invalid_arg(
+                    return Err(crate::tools::invalid_arg(
                         "additional_layers",
                         &format!("'{name}' is not a copper layer"),
                     ));
                 }
                 if name == primary_layer || extras.additional_layers.iter().any(|l| l == name) {
-                    return Err(invalid_arg(
+                    return Err(crate::tools::invalid_arg(
                         "additional_layers",
                         &format!("'{name}' is already one of the zone's layers"),
                     ));
@@ -2747,7 +3074,7 @@ fn zone_extras(
             }
         }
         Some(_) => {
-            return Err(invalid_arg(
+            return Err(crate::tools::invalid_arg(
                 "additional_layers",
                 "expected an array of copper layer names",
             ))
@@ -2759,7 +3086,7 @@ fn zone_extras(
     extras.island = match args.get("island_removal") {
         None | Some(serde_json::Value::Null) => {
             if min_area.is_some() {
-                return Err(invalid_arg(
+                return Err(crate::tools::invalid_arg(
                     "island_min_area",
                     "requires island_removal: 'below_area'",
                 ));
@@ -2771,25 +3098,30 @@ fn zone_extras(
             ("never", None) => Some(builders::IslandRemoval::Never),
             ("below_area", Some(area)) => Some(builders::IslandRemoval::BelowArea(area)),
             ("below_area", None) => {
-                return Err(invalid_arg(
+                return Err(crate::tools::invalid_arg(
                     "island_min_area",
                     "is required with island_removal: 'below_area'",
                 ))
             }
             ("always" | "never", Some(_)) => {
-                return Err(invalid_arg(
+                return Err(crate::tools::invalid_arg(
                     "island_min_area",
                     "requires island_removal: 'below_area'",
                 ))
             }
             _ => {
-                return Err(invalid_arg(
+                return Err(crate::tools::invalid_arg(
                     "island_removal",
                     "expected 'always', 'never' or 'below_area'",
                 ))
             }
         },
-        Some(_) => return Err(invalid_arg("island_removal", "expected a string")),
+        Some(_) => {
+            return Err(crate::tools::invalid_arg(
+                "island_removal",
+                "expected a string",
+            ))
+        }
     };
     let orientation = match args.get("hatch_orientation") {
         None | Some(serde_json::Value::Null) => None,
@@ -2797,7 +3129,9 @@ fn zone_extras(
             value
                 .as_f64()
                 .filter(|number| number.is_finite())
-                .ok_or_else(|| invalid_arg("hatch_orientation", "expected a number of degrees"))?,
+                .ok_or_else(|| {
+                    crate::tools::invalid_arg("hatch_orientation", "expected a number of degrees")
+                })?,
         ),
     };
     extras.hatch = match (positive("hatch_width")?, positive("hatch_gap")?) {
@@ -2808,7 +3142,7 @@ fn zone_extras(
         }),
         (None, None) => {
             if orientation.is_some() {
-                return Err(invalid_arg(
+                return Err(crate::tools::invalid_arg(
                     "hatch_orientation",
                     "requires hatch_width and hatch_gap",
                 ));
@@ -2816,7 +3150,7 @@ fn zone_extras(
             None
         }
         _ => {
-            return Err(invalid_arg(
+            return Err(crate::tools::invalid_arg(
                 "hatch_width",
                 "a hatched fill needs both hatch_width and hatch_gap",
             ))
@@ -2832,26 +3166,30 @@ fn board_shape_arg(
     layer: &str,
     width: f64,
 ) -> Result<konnect_ipc::gen::kiapi::board::types::BoardGraphicShape, CallToolResult> {
-    use crate::tools::invalid_arg;
     let at = |field: &str| format!("shapes[{index}].{field}");
     let number = |field: &str| -> Result<f64, CallToolResult> {
         shape
             .get(field)
             .and_then(serde_json::Value::as_f64)
             .filter(|value| value.is_finite())
-            .ok_or_else(|| invalid_arg(&at(field), "expected a finite number"))
+            .ok_or_else(|| crate::tools::invalid_arg(&at(field), "expected a finite number"))
     };
     let filled = match shape.get("filled") {
         None | Some(serde_json::Value::Null) => false,
         Some(serde_json::Value::Bool(filled)) => *filled,
-        Some(_) => return Err(invalid_arg(&at("filled"), "expected true or false")),
+        Some(_) => {
+            return Err(crate::tools::invalid_arg(
+                &at("filled"),
+                "expected true or false",
+            ))
+        }
     };
     let kind = shape
         .get("type")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| invalid_arg(&at("type"), "expected a shape type"))?;
+        .ok_or_else(|| crate::tools::invalid_arg(&at("type"), "expected a shape type"))?;
     if filled && matches!(kind, "line" | "arc") {
-        return Err(invalid_arg(
+        return Err(crate::tools::invalid_arg(
             &at("filled"),
             "a line or an arc cannot be filled",
         ));
@@ -2860,14 +3198,17 @@ fn board_shape_arg(
         "line" => {
             let (x1, y1, x2, y2) = (number("x1")?, number("y1")?, number("x2")?, number("y2")?);
             if (x1 - x2).abs() < 1e-9 && (y1 - y2).abs() < 1e-9 {
-                return Err(invalid_arg(&at("x2"), "a line needs two different points"));
+                return Err(crate::tools::invalid_arg(
+                    &at("x2"),
+                    "a line needs two different points",
+                ));
             }
             builders::board_segment(layer, width, x1, y1, x2, y2)
         }
         "rectangle" => {
             let (x1, y1, x2, y2) = (number("x1")?, number("y1")?, number("x2")?, number("y2")?);
             if (x1 - x2).abs() < 1e-9 || (y1 - y2).abs() < 1e-9 {
-                return Err(invalid_arg(
+                return Err(crate::tools::invalid_arg(
                     &at("x2"),
                     "a rectangle needs two opposite corners",
                 ));
@@ -2877,7 +3218,10 @@ fn board_shape_arg(
         "circle" => {
             let radius = number("radius")?;
             if radius <= 0.0 {
-                return Err(invalid_arg(&at("radius"), "expected a positive radius"));
+                return Err(crate::tools::invalid_arg(
+                    &at("radius"),
+                    "expected a positive radius",
+                ));
             }
             builders::board_circle(layer, width, number("cx")?, number("cy")?, radius, filled)
         }
@@ -2886,7 +3230,7 @@ fn board_shape_arg(
             let (mid_x, mid_y) = (number("mid_x")?, number("mid_y")?);
             let cross = (mid_x - x1) * (y2 - y1) - (mid_y - y1) * (x2 - x1);
             if cross.abs() < 1e-9 {
-                return Err(invalid_arg(
+                return Err(crate::tools::invalid_arg(
                     &at("mid_x"),
                     "start, mid and end lie on one line, which is not an arc",
                 ));
@@ -2894,10 +3238,11 @@ fn board_shape_arg(
             builders::board_arc(layer, width, x1, y1, mid_x, mid_y, x2, y2)
         }
         "polygon" => {
-            let points = super::pcb_zones::points_arg(shape, "points")
-                .map_err(|_| invalid_arg(&at("points"), "expected an array of {x, y} points"))?;
+            let points = super::pcb_zones::points_arg(shape, "points").map_err(|_| {
+                crate::tools::invalid_arg(&at("points"), "expected an array of {x, y} points")
+            })?;
             if points.len() < 3 {
-                return Err(invalid_arg(
+                return Err(crate::tools::invalid_arg(
                     &at("points"),
                     "a polygon needs at least 3 points",
                 ));
@@ -2905,7 +3250,7 @@ fn board_shape_arg(
             builders::board_polygon(layer, width, filled, &[points])
         }
         other => {
-            return Err(invalid_arg(
+            return Err(crate::tools::invalid_arg(
                 &at("type"),
                 &format!("'{other}' is not one of line, rectangle, circle, arc, polygon"),
             ))
@@ -2917,14 +3262,13 @@ async fn handle_add_board_graphic(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    use crate::tools::invalid_arg;
     let board_path = get_path(args, "board")?;
     let layer = match require_str(args, "layer") {
         Ok(layer) => layer.to_string(),
         Err(error) => return Ok(error),
     };
     if builders::try_layer_from_name(&layer).is_err() {
-        return Ok(invalid_arg(
+        return Ok(crate::tools::invalid_arg(
             "layer",
             &format!(
                 "'{layer}' is not a KiCad board layer (e.g. Edge.Cuts, F.SilkS, Dwgs.User, F.Cu)"
@@ -2937,14 +3281,25 @@ async fn handle_add_board_graphic(
         None | Some(serde_json::Value::Null) => default_width,
         Some(value) => match value.as_f64().filter(|w| w.is_finite() && *w > 0.0) {
             Some(width) => width,
-            None => return Ok(invalid_arg("width", "expected a positive number of mm")),
+            None => {
+                return Ok(crate::tools::invalid_arg(
+                    "width",
+                    "expected a positive number of mm",
+                ))
+            }
         },
     };
     let Some(requested) = args.get("shapes").and_then(serde_json::Value::as_array) else {
-        return Ok(invalid_arg("shapes", "expected an array of shapes"));
+        return Ok(crate::tools::invalid_arg(
+            "shapes",
+            "expected an array of shapes",
+        ));
     };
     if requested.is_empty() {
-        return Ok(invalid_arg("shapes", "give at least one shape"));
+        return Ok(crate::tools::invalid_arg(
+            "shapes",
+            "give at least one shape",
+        ));
     }
     // Every shape is validated before anything is sent: one bad entry
     // refuses the whole call rather than drawing half an outline.

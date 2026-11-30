@@ -1,5 +1,6 @@
 //! Tool trait definitions, ToolContext, and all toolset modules.
 
+pub(crate) mod autoroute;
 #[cfg(test)]
 mod board_extents_tests;
 mod board_session;
@@ -24,9 +25,11 @@ mod lcsc_packages;
 pub mod library;
 pub mod library_edit;
 mod library_footprint;
+pub mod library_symbol_edit;
 pub(crate) mod live_board;
 pub mod manufacturing;
 pub(crate) mod navigation_target;
+pub mod pcb_annotation;
 pub mod pcb_board;
 pub mod pcb_components;
 pub mod pcb_export;
@@ -56,6 +59,7 @@ pub mod schematic_builder;
 mod schematic_placement_tests;
 pub(crate) mod simulation;
 pub mod svg_import;
+pub(crate) mod teardrops;
 pub mod templates;
 pub mod verification;
 
@@ -557,6 +561,7 @@ where
     F: FnOnce(&konnect_ipc::client::KiCadIpcClient) -> anyhow::Result<T> + Send + 'static,
 {
     match tokio::task::spawn_blocking(move || {
+        let _turn = kicad_turn(&address).map_err(konnect_ipc::IpcFailure::Rejected)?;
         f(&konnect_ipc::client::KiCadIpcClient::new(&address)).map_err(|error| {
             warn_if_ipc_unreachable(&address, &error);
             konnect_ipc::IpcFailure::from_error(error)
@@ -566,6 +571,40 @@ where
     {
         Ok(result) => Ok(result),
         Err(e) => Err(anyhow::anyhow!("Thread error: {}", e)),
+    }
+}
+
+/// How long a live call waits for another one on the same KiCad to finish.
+/// Long enough for the slowest single call that holds a turn: an SES import
+/// that runs KiCad's DRC on a large board inside it.
+const KICAD_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Take this KiCad endpoint's turn: one live call at a time, across every
+/// Konnect process on this machine.
+///
+/// KiCad refuses a request that arrives while it is still handling another
+/// (`AS_BUSY`), and a commit opened by one call cannot share the editor with a
+/// second. Calls an AI client sends in parallel, or that two AI sessions send
+/// to the same KiCad, therefore used to fail at random. The turn is a lock
+/// file named for the endpoint, held for the whole call. When no lock can be
+/// made (no state directory), calls proceed unserialised as before.
+pub(crate) fn kicad_turn(address: &str) -> Result<Option<std::fs::File>, String> {
+    if address.is_empty() {
+        return Ok(None);
+    }
+    match konnect_sexp::acquire_named_lock_within(&format!("kicad-api:{address}"), KICAD_TURN_WAIT)
+    {
+        Ok(Some(lock)) => Ok(Some(lock)),
+        Ok(None) => Err(format!(
+            "another Konnect call has been using the KiCad at {} for over {} seconds; nothing \
+             was sent. Wait for it to finish, then retry",
+            konnect_ipc::redact_endpoint(address),
+            KICAD_TURN_WAIT.as_secs()
+        )),
+        Err(error) => {
+            tracing::debug!("KiCad call not serialised: {error}");
+            Ok(None)
+        }
     }
 }
 
@@ -723,10 +762,75 @@ where
         + Send
         + 'static,
 {
+    // `f` runs at most once, on the KiCad that turns out to hold the board, so
+    // it waits here until an attempt binds.
+    let f = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
+    let configured = ctx.config.ipc_address.clone();
+    let first = remembered_endpoint(board_path).unwrap_or_else(|| configured.clone());
+
+    let result = bind_and_run(ctx, board_path, first.clone(), f.clone()).await?;
+    // Search elsewhere only if the operation never ran: once it has, its own
+    // result is the answer, whatever happened to the KiCad afterwards.
+    let not_run = f
+        .lock()
+        .map(|operation| operation.is_some())
+        .unwrap_or(false);
+    if !not_run || !holder_may_be_elsewhere(&result) {
+        return Ok(result);
+    }
+    // The KiCad asked does not hold this board. Ask the others.
+    let board = board_path.to_path_buf();
+    let tried = first.clone();
+    let other = tokio::task::spawn_blocking(move || {
+        // The configured KiCad too: the first attempt may have gone to a
+        // remembered one that has since closed.
+        let candidates = move || {
+            let mut candidates = vec![configured];
+            candidates.extend(konnect_ipc::discover_endpoints());
+            candidates
+        };
+        other_holder(&tried, &board, candidates, probe_holding)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("Thread error: {error}"))?;
+    match other {
+        Ok(Some(address)) => {
+            tracing::info!(
+                "{} is open in the KiCad at {}, not the one asked first; using that",
+                board_path.display(),
+                konnect_ipc::redact_endpoint(&address)
+            );
+            remember_endpoint(board_path, &address);
+            bind_and_run(ctx, board_path, address, f).await
+        }
+        Ok(None) => Ok(result),
+        Err(refusal) => Ok(Err(konnect_ipc::IpcFailure::Rejected(refusal))),
+    }
+}
+
+type SharedBoardOperation<F> = std::sync::Arc<std::sync::Mutex<Option<F>>>;
+
+/// One attempt: bind `board` on the KiCad at `address`, then run the
+/// operation there. The operation is taken only once binding succeeds.
+async fn bind_and_run<T, F>(
+    ctx: &ToolContext,
+    board_path: &std::path::Path,
+    address: String,
+    f: SharedBoardOperation<F>,
+) -> anyhow::Result<Result<BoardBinding<T>, konnect_ipc::IpcFailure>>
+where
+    T: Send + 'static,
+    F: FnOnce(
+            &konnect_ipc::client::KiCadIpcClient,
+            konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
+        ) -> anyhow::Result<T>
+        + Send
+        + 'static,
+{
     let requested = board_path.to_path_buf();
     let observation = requested.clone();
     let memory = ctx.board_session.clone();
-    with_ipc_classified(ctx.config.ipc_address.clone(), move |client| {
+    with_ipc_classified(address, move |client| {
         let document = match client.find_open_board(&requested) {
             Ok(document) => document,
             // Classified by the typed status in the chain, never by message
@@ -745,9 +849,236 @@ where
             },
         };
         memory.observe_live(&observation);
-        f(client, document).map(BoardBinding::Bound)
+        let operation = f
+            .lock()
+            .map_err(|_| anyhow::anyhow!("board operation lock is poisoned"))?
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("board operation already ran"))?;
+        operation(client, document).map(BoardBinding::Bound)
     })
     .await
+}
+
+/// Whether a failed attempt says only that this KiCad lacks the board — not
+/// reachable, no PCB editor, or other boards open — so another KiCad may
+/// hold it. A refusal about the board itself is final.
+fn holder_may_be_elsewhere<T>(result: &Result<BoardBinding<T>, konnect_ipc::IpcFailure>) -> bool {
+    use konnect_ipc::client::BoardTargetError;
+    match result {
+        Ok(BoardBinding::Unserved { .. }) => true,
+        Err(konnect_ipc::IpcFailure::Unreachable(_)) => true,
+        Err(konnect_ipc::IpcFailure::Target { error, .. }) => matches!(
+            error,
+            BoardTargetError::WrongDocument { .. } | BoardTargetError::NoOpenDocuments { .. }
+        ),
+        _ => false,
+    }
+}
+
+static REMEMBERED_ENDPOINTS: std::sync::Mutex<
+    Option<std::collections::HashMap<std::path::PathBuf, String>>,
+> = std::sync::Mutex::new(None);
+
+fn remembered_endpoint(board: &std::path::Path) -> Option<String> {
+    REMEMBERED_ENDPOINTS
+        .lock()
+        .ok()?
+        .as_ref()?
+        .get(board)
+        .cloned()
+}
+
+fn remember_endpoint(board: &std::path::Path, address: &str) {
+    if let Ok(mut map) = REMEMBERED_ENDPOINTS.lock() {
+        map.get_or_insert_with(Default::default)
+            .insert(board.to_path_buf(), address.to_string());
+    }
+}
+
+/// Which other KiCad holds `board`, after the one at `tried` did not.
+///
+/// Every KiCad endpoint of this user is asked: a second KiCad opens its own
+/// `api-<pid>.sock` beside `api.sock`. Two other windows holding the same
+/// board are refused with both named, since a change could reach either.
+/// `Ok(None)`: no other KiCad holds it, and the first answer stands.
+/// What asking one KiCad whether it holds a board found out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Holding {
+    Yes,
+    No,
+    /// It could not be asked (busy, or an answer that says nothing about the
+    /// board); absence is not proven.
+    Unknown(String),
+}
+
+/// Ask the KiCad at `address`, in its turn, whether `board` is open there.
+fn probe_holding(address: &str, board: &std::path::Path) -> Holding {
+    let _turn = match kicad_turn(address) {
+        Ok(turn) => turn,
+        Err(message) => return Holding::Unknown(message),
+    };
+    match konnect_ipc::client::KiCadIpcClient::new(address).find_open_board(board) {
+        Ok(_) => Holding::Yes,
+        Err(error) => {
+            if BoardEditorAbsence::from_error(&error).is_some() {
+                return Holding::No;
+            }
+            match konnect_ipc::IpcFailure::from_error(error) {
+                konnect_ipc::IpcFailure::Unreachable(_) => Holding::No,
+                konnect_ipc::IpcFailure::Target {
+                    error:
+                        konnect_ipc::client::BoardTargetError::WrongDocument { .. }
+                        | konnect_ipc::client::BoardTargetError::NoOpenDocuments { .. },
+                    ..
+                } => Holding::No,
+                other => Holding::Unknown(other.message().to_string()),
+            }
+        }
+    }
+}
+
+/// Which other KiCad holds `board`, after the one at `tried` did not.
+///
+/// Every KiCad endpoint of this user is asked: a second KiCad opens its own
+/// `api-<pid>.sock` beside `api.sock`. Two other windows holding the same
+/// board are refused with both named, since a change could reach either, and
+/// so is a KiCad that could not be asked, since it might be the one.
+/// `Ok(None)`: every other KiCad answered that it does not hold it.
+fn other_holder(
+    tried: &str,
+    board: &std::path::Path,
+    discover: impl FnOnce() -> Vec<String>,
+    holds: impl Fn(&str, &std::path::Path) -> Holding,
+) -> Result<Option<String>, String> {
+    let mut holding = Vec::new();
+    let mut unknown = Vec::new();
+    let mut asked = Vec::new();
+    for address in discover() {
+        if address.is_empty() || address == tried || asked.contains(&address) {
+            continue;
+        }
+        asked.push(address.clone());
+        match holds(&address, board) {
+            Holding::Yes => holding.push(address),
+            Holding::No => {}
+            Holding::Unknown(why) => unknown.push((address, why)),
+        }
+    }
+    let named = |list: &[String]| {
+        list.iter()
+            .map(|address| konnect_ipc::redact_endpoint(address))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if holding.len() > 1 {
+        return Err(format!(
+            "{} is open in {} KiCad windows at once ({}); a change could reach either. Close \
+             it in all but one, then retry. Nothing was sent",
+            board.display(),
+            holding.len(),
+            named(&holding)
+        ));
+    }
+    if !unknown.is_empty() {
+        let (addresses, reasons): (Vec<_>, Vec<_>) = unknown.into_iter().unzip();
+        return Err(format!(
+            "the KiCad at {} could not be asked whether {} is open there ({}); it may hold \
+             the board, so nothing was sent. Retry when it is free",
+            named(&addresses),
+            board.display(),
+            reasons.join("; ")
+        ));
+    }
+    Ok(holding.pop())
+}
+
+#[cfg(test)]
+mod other_holder_tests {
+    use super::{other_holder, Holding};
+    use std::path::Path;
+
+    const DEFAULT: &str = "ipc:///tmp/kicad/api.sock";
+    const SECOND: &str = "ipc:///tmp/kicad/api-200.sock";
+    const THIRD: &str = "ipc:///tmp/kicad/api-300.sock";
+
+    fn all() -> Vec<String> {
+        vec![DEFAULT.to_string(), SECOND.to_string(), THIRD.to_string()]
+    }
+
+    fn answer(yes: bool) -> Holding {
+        if yes {
+            Holding::Yes
+        } else {
+            Holding::No
+        }
+    }
+
+    #[test]
+    fn the_kicad_that_holds_the_board_is_found_without_asking_the_first_again() {
+        let board = Path::new("/boards/second.kicad_pcb");
+        let found = other_holder(DEFAULT, board, all, |address, _| {
+            assert_ne!(
+                address, DEFAULT,
+                "the KiCad already asked is not asked again"
+            );
+            answer(address == SECOND)
+        });
+        assert_eq!(found.unwrap().as_deref(), Some(SECOND));
+    }
+
+    #[test]
+    fn a_board_open_in_two_other_kicads_is_refused_with_both_named() {
+        let board = Path::new("/boards/twice.kicad_pcb");
+        let error = other_holder(DEFAULT, board, all, |_, _| Holding::Yes).unwrap_err();
+        assert!(error.contains("2 KiCad windows"), "{error}");
+        assert!(
+            error.contains("api-200.sock") && error.contains("api-300.sock"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_kicad_that_could_not_be_asked_is_not_taken_as_absent() {
+        let board = Path::new("/boards/busy.kicad_pcb");
+        let error = other_holder(DEFAULT, board, all, |address, _| {
+            if address == THIRD {
+                Holding::Unknown("AS_BUSY".into())
+            } else {
+                Holding::No
+            }
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("api-300.sock") && error.contains("AS_BUSY"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn no_other_holder_leaves_the_first_answer() {
+        let board = Path::new("/boards/nowhere.kicad_pcb");
+        assert_eq!(
+            other_holder(DEFAULT, board, all, |_, _| Holding::No).unwrap(),
+            None
+        );
+    }
+}
+
+/// The text for a live-board call that reached KiCad's API and failed.
+///
+/// A busy KiCad is running with the board loaded, so saying otherwise sends
+/// the reader to the wrong fix. `AS_BUSY` is the status name the IPC client
+/// renders into every such message.
+pub(crate) fn live_board_failure_text(message: &str) -> String {
+    if message.contains("AS_BUSY") {
+        format!(
+            "KiCad is busy and refused the request; nothing was changed. A dialog is open or a \
+             tool is active in the PCB editor. Close the dialog, press Esc in the editor so no \
+             tool is active, then retry. (IPC error: {message})"
+        )
+    } else {
+        format!("KiCAD must be running with the board loaded (IPC error: {message})")
+    }
 }
 
 /// Run `f` against KiCad's IPC API, reporting a failure as its message.
@@ -761,6 +1092,7 @@ where
     F: FnOnce(&konnect_ipc::client::KiCadIpcClient) -> anyhow::Result<T> + Send + 'static,
 {
     match tokio::task::spawn_blocking(move || {
+        let _turn = kicad_turn(&address)?;
         f(&konnect_ipc::client::KiCadIpcClient::new(&address)).map_err(|error| {
             warn_if_ipc_unreachable(&address, &error);
             format!("{error:#}")

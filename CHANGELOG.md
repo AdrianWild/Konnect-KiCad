@@ -4,10 +4,170 @@ Releases are versioned by date, `YYYY.M.D`
 (see [Versioning](docs/TESTING_AND_RELEASE.md#versioning)). Argument-level
 compatibility notes are in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
+## 2026.11.30
+
+Autorouting for any board, the features 2026.11.26 listed as not implemented,
+and fixes for running more than one KiCad or AI session. The registry grows
+from 271 to 288 tools and from 24 to 25 toolsets.
+
+### Added: autorouting for any board
+
+- `export_board_dsn` (`integration`): a Specctra DSN of any board: any layer
+  count, parts on both sides, curved outlines and cutouts, zones as planes,
+  existing routing (locked routing marked fixed). Two writers:
+  - `kicad`: KiCad's own exporter, run through KiCad's Python on a private copy
+    of the live board (unsaved edits included) or the saved file, with the
+    `.kicad_pro` so net-class widths come through;
+  - `konnect`: written by Konnect from KiCad's live data, with every pad's
+    copper exactly as KiCad computes it (round pads as true circles). It works
+    on KiCad 11, which removes KiCad's Python module.
+
+  `auto` (default) uses KiCad's writer when its Python is there.
+  `unrouted_nets` leaves plane nets out of the routing job.
+- `import_specctra_session` (`integration`): any Specctra session onto the
+  board open in KiCad, as one undo step, with no manifest. Footprints never
+  move. Routing already on the board, including the fixed wiring Freerouting
+  writes back, is not created twice. Refuses before changing anything when a
+  net or layer is missing or the routing does not land on the board's pads
+  (`skip_unknown_nets` imports the rest). `mode: "replace"` removes unlocked
+  routing the session no longer has, on the nets it routes. Blind and buried
+  vias keep their span; drills come from KiCad's via names. Warns when tracks
+  are narrower than the project's minimum track width.
+- `fanout_plane_pads` (`pcb_zones`): a short track and through via from each
+  unconnected surface-mount pad of the named plane nets to the plane. The via
+  goes on the plane's main filled copper as KiCad last filled it (islands cut
+  off from the plane do not count; refill zones first if the fill is stale), inside the outline, clear of every other
+  net. A smaller fallback via and via-in-pad can be allowed for crowded pads.
+  Pads with no room are reported, not guessed.
+
+### Added: features listed as not implemented in 2026.11.26
+
+- `set_teardrops` (`pcb_zones`): teardrops built by KiCad's own generator.
+  KiCad's API cannot switch teardrops on for pads and vias, so this works on a
+  closed board: KiCad's Python sets them on a copy, kicad-cli refills it
+  (which builds the teardrops and runs DRC), and the result is written back
+  only if the board did not change meanwhile. KiCad keeps them current on
+  every later refill. A board open in KiCad is refused with the reason.
+- New toolset `pcb_annotation`: `add_dimension` (aligned, orthogonal, leader,
+  centre mark, radial; KiCad measures it), `add_barcode` (QR, Micro QR, Data
+  Matrix, Code 39, Code 128), `group_board_items`, `query_board_annotations`
+  and `delete_board_annotation` (dissolving a group keeps its members). All on
+  the live board, each one undo step, each read back.
+- `add_symbol_pin`, `edit_symbol_pin`, `delete_symbol_pin`,
+  `list_symbol_graphics`, `add_symbol_graphic`, `delete_symbol_graphic`
+  (`library_edit`): edit a library symbol's pins (number, name, type, style,
+  position, direction, length, hidden, text sizes, unit and body style) and its
+  body graphics (line, polyline, rectangle, circle, arc, text; stroke and
+  fill). Ambiguous pins, duplicate numbers, derived symbols, unknown units and
+  stale graphic indices are refused.
+- `add_footprint_pad` and `edit_footprint_pad` take chamfered rectangles
+  (`chamfer_ratio`, `chamfer_corners`) and custom pads (anchor shape plus
+  polygon primitives), written the way KiCad writes them.
+- `export_schematic_plot` (`sch_export`): schematic DXF and PostScript, one
+  file per sheet, each checked complete before any is published. KiCad 10 no
+  longer plots HPGL (`kicad-cli` exits with "no longer supported"), so it is
+  not offered.
+- `add_schematic_image` (`sch_drawing`): embed a PNG or JPEG in a sheet, sized
+  as KiCad sizes it (measured on 10.0.7); `batch_delete` removes it.
+- `add_layer` adds copper layers to a board open in KiCad, live, and takes
+  `copper_layer_count`.
+
+### Changed
+
+- Konnect finds the KiCad that holds a board. When the configured KiCad does
+  not have it, the other KiCad instances of this user are asked (a second
+  KiCad opens its own `api-<pid>.sock`), and the one with that exact file open
+  is used and remembered. A board open in two KiCads is refused with both
+  named, since a change could reach either.
+- Live calls to one KiCad take turns, across every Konnect process on the
+  machine (a lock file per KiCad endpoint, waited for up to 5 minutes). Two
+  AI sessions, or parallel calls from one, no longer collide in KiCad.
+- `save_project` takes `board` and saves that exact board in whichever KiCad
+  holds it; without it, the reply names the board that was saved.
+- `batch_delete` and `batch_delete_schematic_components` reply with counts
+  and failures; `verbose: true` adds the UUID lists. See
+  [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
+- Old unheld lock files are removed at startup (older than 7 days), and every
+  lock is re-checked after it is taken so removal is safe. The lock directory
+  had grown to tens of thousands of empty files.
+- Track and arc readback carries `locked`; zone readback carries KiCad's fill.
+
+### Performance
+
+Measured on this machine against KiCad 10.0.7, release build unless noted.
+
+- `search_symbols`: about 1.8 s per search (3.0 s for a rare part) to 3 to 5 ms
+  after the first. Each library's symbol names are indexed once and re-read
+  only when the file changes, and KiCad's path settings (`kicad_common.json`)
+  are parsed once per change instead of once per library entry, which also
+  speeds every tool that resolves a library path.
+- `list_custom_drc_rules`: 1.2 s to under 1 ms when the rules have not changed.
+  KiCad's verdict on a rules file is remembered by its exact text.
+- `fanout_plane_pads`: about ten times faster (4.1 s to 0.4 s, debug build; 0.12
+  s release on a 4-layer board). Plane outlines and fills are prepared once,
+  and pads too far away to matter are skipped before the exact checks.
+- `load_toolset` replies carry tool names, not descriptions (about 7 KB to
+  0.5 KB, roughly 2,000 tokens less per load); the descriptions already arrive
+  through `tools/list`. `include_descriptions` brings them back.
+- `query_traces` returns 100 tracks by default with the total and a count per
+  layer (86 KB to 16 KB on a 535-track board); `limit` and `offset` page.
+- Each call reuses its connection to KiCad between requests, saving 0.1 to 0.2
+  ms per request.
+
+### Fixed
+
+- `add_layer` gave layers the wrong number for KiCad 10 (In2.Cu could take
+  In1.Cu's 4) and wrote copper after the technical layers. It now uses KiCad
+  10's numbers, read off KiCad's own layer table, in KiCad's order, keeps CRLF
+  files CRLF, and refuses to lower the copper count.
+
+### Verified
+
+- Against KiCad 10.0.7, in separate scratch KiCad instances only:
+  - Autorouting round trip on a 4-layer board with a round outline and parts
+    on both sides, with each writer: export, Freerouting, import of 438 to 450
+    tracks, fan-out, refill. KiCad DRC on the saved result has no clearance,
+    short, edge or crossing errors. A second import creates nothing.
+  - Konnect found a board in a second KiCad through the default socket and
+    edited and saved it there; 50 edits from two Konnect processes at once all
+    succeeded.
+  - Dimensions of every kind, barcodes, groups (including the refusals) and
+    live layer changes, read back from KiCad and from the saved file.
+  - Teardrops: 175 built by KiCad on a test board, unchanged on a second run,
+    removed by `remove`; DRC identical before and after.
+  - Symbol and pad edits survive `kicad-cli sym upgrade` / `fp upgrade` and
+    render in KiCad's SVG plots; schematic images survive `sch upgrade` and
+    appear in SVG and PDF plots; DXF and PostScript plots are complete.
+  - Bus aliases decide KiCad's bus membership in ERC: with no alias, DP and DM
+    are flagged as not bus members; with `USB=[DP]`, only DM; with
+    `USB=[DP, DM]`, neither.
+- Text variables are served by KiCad's project manager, not by a PCB editor
+  opened on its own (that answers `AS_UNHANDLED`), so `get_text_variables` and
+  `set_text_variables` use the project file there, as designed.
+- Not verified: Ctrl+Z after an import, fan-out, annotation or layer change
+  (KiCad's API has no undo command, and pressing keys would reach whatever
+  window is in front; each is one commit); Konnect on Windows and Linux,
+  including finding KiCad's Python there.
+
+## 2026.11.29
+
+Fixes found while using 2026.11.26 on real boards. No tools added or removed.
+
+### Fixed
+
+- A request KiCad refuses as busy is sent again for up to 3 seconds. KiCad is
+  briefly busy after each edit (zone refill, 3D model reload), so a quick run
+  of edits used to fail at random. Found in use: 49 of 51 busy failures in two
+  sessions came from runs of `delete_trace` and `set_placed_footprint_models`.
+- When KiCad stays busy, the error says so and says what to do (close the open
+  dialog, press Esc), instead of "KiCAD must be running with the board loaded".
+- `add_wire` and `batch_add_wire` name their delete counterparts in their
+  descriptions.
+
 ## 2026.11.26
 
 First release of the community fork, continuing from upstream Konnect v0.13.0.
-228 → 271 tools.
+The registry grew from 228 to 271.
 
 ### Added — kicad-cli
 

@@ -1,6 +1,8 @@
 //! `library_edit` toolset — changing library parts that already exist:
-//! delete a footprint, add or remove a pad, edit a symbol's properties, copy
-//! a symbol to another library.
+//! delete a footprint, add or remove a pad (including chamfered and custom
+//! shapes), edit a symbol's properties, copy a symbol to another library. The
+//! symbol pin and graphic tools of the same toolset are in
+//! `library_symbol_edit.rs`.
 //!
 //! Text-level, structure-aware edits: a block is located as a direct child of
 //! its root, never by a pattern that could match inside a string or a nested
@@ -16,7 +18,14 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 const PAD_TYPES: &[&str] = &["smd", "thru_hole", "np_thru_hole", "connect"];
-const PAD_SHAPES: &[&str] = &["rect", "oval", "circle", "roundrect"];
+const PAD_SHAPES: &[&str] = &[
+    "rect",
+    "oval",
+    "circle",
+    "roundrect",
+    "chamfered_rect",
+    "custom",
+];
 /// Fabrication properties a pad can carry, as (argument value, file token).
 const PAD_PROPERTIES: &[(&str, &str)] = &[
     ("bga", "pad_prop_bga"),
@@ -37,6 +46,38 @@ const SYMBOL_PROPERTIES: &[(&str, &str)] = &[
     ("keywords", "ki_keywords"),
     ("footprint_filters", "ki_fp_filters"),
 ];
+
+/// Schema of the corners a chamfered pad cuts, shared with `edit_footprint_pad`.
+pub(super) fn chamfer_corners_schema(description: &str) -> Value {
+    json!({
+        "type": "array", "minItems": 1, "uniqueItems": true,
+        "items": { "type": "string", "enum": CHAMFER_CORNERS },
+        "description": description
+    })
+}
+
+/// Schema of a custom pad's polygons, shared with `edit_footprint_pad`.
+pub(super) fn primitives_schema(description: &str) -> Value {
+    json!({
+        "type": "array", "minItems": 1,
+        "description": description,
+        "items": {
+            "type": "object",
+            "properties": {
+                "points": {
+                    "type": "array", "minItems": 3,
+                    "items": {
+                        "type": "object",
+                        "properties": { "x": { "type": "number" }, "y": { "type": "number" } },
+                        "required": ["x", "y"]
+                    }
+                },
+                "stroke_width_mm": { "type": "number", "minimum": 0, "description": "Outline width added around the polygon (default 0)" }
+            },
+            "required": ["points"]
+        }
+    })
+}
 
 pub fn tools() -> Vec<ToolDef> {
     vec![
@@ -59,22 +100,34 @@ pub fn tools() -> Vec<ToolDef> {
             "Add one pad to an existing footprint (.kicad_mod), leaving everything else in the \
              file untouched. Besides the geometry `create_footprint` takes, a pad can carry a \
              fabrication property (test point, fiducial, heatsink, castellated, BGA) and its \
-             own solder-mask and paste margins. A pad number that already exists is refused \
-             unless `allow_duplicate_number` is set (several pads sharing a number are one \
-             electrical pin, e.g. a thermal pad split in two).",
+             own solder-mask and paste margins. Shapes include KiCad's chamfered rectangle \
+             (`chamfer_ratio` and `chamfer_corners`, optionally with the other corners \
+             rounded) and the custom pad: an anchor (`anchor_shape`, sized by width/height) \
+             merged with the filled polygons in `primitives`, in pad-local millimetres. \
+             Refused: a pad number that already exists unless `allow_duplicate_number` is \
+             set (several pads sharing a number are one electrical pin, e.g. a thermal pad \
+             split in two); chamfer arguments on another shape; custom arguments on another \
+             shape; a chamfered rectangle without corners; a custom pad without polygons, or \
+             with a polygon of fewer than 3 points or no area; a round anchor that is not \
+             square. The shape is answered as read back from the saved file.",
             json!({
                 "type": "object",
                 "properties": {
                     "footprint_path": { "type": "string", "description": "Path to the .kicad_mod file" },
                     "number": { "type": "string", "description": "Pad number/name; empty for an unnumbered mechanical pad" },
                     "type": { "type": "string", "enum": ["smd", "thru_hole", "np_thru_hole", "connect"] },
-                    "shape": { "type": "string", "enum": ["rect", "oval", "circle", "roundrect"] },
+                    "shape": { "type": "string", "enum": ["rect", "oval", "circle", "roundrect", "chamfered_rect", "custom"] },
                     "x": { "type": "number" }, "y": { "type": "number" },
-                    "width": { "type": "number", "exclusiveMinimum": 0 },
-                    "height": { "type": "number", "exclusiveMinimum": 0 },
+                    "width": { "type": "number", "exclusiveMinimum": 0, "description": "Pad width in mm; for a custom pad, the anchor's width" },
+                    "height": { "type": "number", "exclusiveMinimum": 0, "description": "Pad height in mm; for a custom pad, the anchor's height" },
                     "rotation": { "type": "number", "default": 0 },
                     "drill": { "type": "number", "exclusiveMinimum": 0, "description": "Drill diameter in mm; required for thru_hole and np_thru_hole" },
-                    "roundrect_rratio": { "type": "number", "minimum": 0, "maximum": 0.5, "description": "Corner radius ratio for shape 'roundrect' (default 0.25)" },
+                    "roundrect_rratio": { "type": "number", "minimum": 0, "maximum": 0.5, "description": "Corner radius ratio for shape 'roundrect' (default 0.25), or of the corners a 'chamfered_rect' leaves uncut (default 0, square)" },
+                    "chamfer_ratio": { "type": "number", "minimum": 0, "maximum": 0.5, "description": "Shape 'chamfered_rect' only: chamfer size as a fraction of the shorter side (default 0.2)" },
+                    "chamfer_corners": chamfer_corners_schema("Shape 'chamfered_rect' only (required there): the corners to cut"),
+                    "anchor_shape": { "type": "string", "enum": ["rect", "circle"], "description": "Shape 'custom' only: the anchor pad the polygons are merged with (default rect); a circle needs equal width and height" },
+                    "custom_clearance": { "type": "string", "enum": ["outline", "convexhull"], "description": "Shape 'custom' only: clearance follows the pad outline (default) or its convex hull" },
+                    "primitives": primitives_schema("Shape 'custom' only (required there): filled polygons merged with the anchor, in mm relative to the pad position and unrotated"),
                     "layers": { "type": "array", "items": { "type": "string" }, "description": "Pad layers. Default: F.Cu/F.Paste/F.Mask for smd, *.Cu/*.Mask for through-hole, F.Cu/F.Mask for connect." },
                     "property": { "type": "string", "enum": ["bga", "fiducial_global", "fiducial_local", "testpoint", "heatsink", "castellated", "mechanical"], "description": "Fabrication property" },
                     "solder_mask_margin": { "type": "number", "description": "Per-pad solder-mask expansion in mm (negative shrinks the opening)" },
@@ -147,7 +200,7 @@ pub fn tools() -> Vec<ToolDef> {
     ]
 }
 
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -163,20 +216,20 @@ fn quote(value: &str) -> String {
     out
 }
 
-fn mm(value: f64) -> String {
+pub(super) fn mm(value: f64) -> String {
     let rounded = (value * 1e6).round() / 1e6;
     let text = format!("{rounded}");
     text.strip_suffix(".0").unwrap_or(&text).to_string()
 }
 
-fn has_extension(path: &Path, extension: &str) -> bool {
+pub(super) fn has_extension(path: &Path, extension: &str) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(extension))
 }
 
 /// The byte range of the first quoted string in `block`, quotes included.
-fn first_string_range(block: &str) -> Option<(usize, usize)> {
+pub(super) fn first_string_range(block: &str) -> Option<(usize, usize)> {
     let open = block.find('"')?;
     let bytes = block.as_bytes();
     let mut close = open + 1;
@@ -201,7 +254,11 @@ fn nth_string_range(block: &str, n: usize) -> Option<(usize, usize)> {
 
 /// Direct children of `root_tag` whose head is `tag`, with the value of
 /// their first atom (a pad number, a symbol or property name).
-fn named_children(content: &str, root_tag: &str, tag: &str) -> Vec<(String, usize, usize)> {
+pub(super) fn named_children(
+    content: &str,
+    root_tag: &str,
+    tag: &str,
+) -> Vec<(String, usize, usize)> {
     let open = format!("({tag}");
     find_direct_child_blocks(content, root_tag)
         .into_iter()
@@ -219,6 +276,335 @@ fn named_children(content: &str, root_tag: &str, tag: &str) -> Vec<(String, usiz
             Some((name, start, end))
         })
         .collect()
+}
+
+/// Corners KiCad can chamfer, in the order it writes them.
+pub(super) const CHAMFER_CORNERS: &[&str] =
+    &["top_left", "top_right", "bottom_left", "bottom_right"];
+
+/// A refused argument: the field, and why.
+pub(super) type ArgRefusal = (&'static str, String);
+
+/// One filled polygon of a custom pad, in pad-local millimetres.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PadPolygon {
+    pub(super) points: Vec<(f64, f64)>,
+    pub(super) stroke_width_mm: f64,
+}
+
+/// The chamfer and custom-shape arguments `add_footprint_pad` and
+/// `edit_footprint_pad` share, each checked on its own; which shape they
+/// belong to is decided by the caller.
+#[derive(Debug, Default)]
+pub(super) struct PadShapeArgs {
+    pub(super) roundrect_rratio: Option<f64>,
+    pub(super) chamfer_ratio: Option<f64>,
+    pub(super) chamfer_corners: Option<Vec<&'static str>>,
+    pub(super) anchor_shape: Option<&'static str>,
+    pub(super) custom_clearance: Option<&'static str>,
+    pub(super) primitives: Option<Vec<PadPolygon>>,
+}
+
+impl PadShapeArgs {
+    pub(super) fn has_chamfer(&self) -> bool {
+        self.chamfer_ratio.is_some() || self.chamfer_corners.is_some()
+    }
+
+    pub(super) fn has_custom(&self) -> bool {
+        self.anchor_shape.is_some() || self.custom_clearance.is_some() || self.primitives.is_some()
+    }
+
+    /// The first custom-pad argument given, to name in a refusal.
+    pub(super) fn first_custom_field(&self) -> &'static str {
+        if self.primitives.is_some() {
+            "primitives"
+        } else if self.anchor_shape.is_some() {
+            "anchor_shape"
+        } else {
+            "custom_clearance"
+        }
+    }
+
+    pub(super) fn first_chamfer_field(&self) -> &'static str {
+        if self.chamfer_corners.is_some() {
+            "chamfer_corners"
+        } else {
+            "chamfer_ratio"
+        }
+    }
+}
+
+fn pad_ratio_arg(args: &Value, field: &'static str) -> Result<Option<f64>, ArgRefusal> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_f64() {
+            Some(ratio) if ratio.is_finite() && (0.0..=0.5).contains(&ratio) => Ok(Some(ratio)),
+            _ => Err((field, "must be a number from 0 to 0.5".to_string())),
+        },
+    }
+}
+
+fn pad_choice_arg(
+    args: &Value,
+    field: &'static str,
+    choices: &[&'static str],
+) -> Result<Option<&'static str>, ArgRefusal> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => choices
+            .iter()
+            .find(|choice| **choice == value.as_str())
+            .map(|choice| Some(*choice))
+            .ok_or_else(|| (field, format!("expected one of {}", choices.join(", ")))),
+        Some(_) => Err((field, "expected a string".to_string())),
+    }
+}
+
+/// Twice the signed area of a polygon (the shoelace sum).
+fn doubled_area(points: &[(f64, f64)]) -> f64 {
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|((x1, y1), (x2, y2))| x1 * y2 - x2 * y1)
+        .sum()
+}
+
+/// Read and check `roundrect_rratio`, `chamfer_ratio`, `chamfer_corners`,
+/// `anchor_shape`, `custom_clearance` and `primitives`.
+pub(super) fn pad_shape_args(args: &Value) -> Result<PadShapeArgs, ArgRefusal> {
+    let mut parsed = PadShapeArgs {
+        roundrect_rratio: pad_ratio_arg(args, "roundrect_rratio")?,
+        chamfer_ratio: pad_ratio_arg(args, "chamfer_ratio")?,
+        anchor_shape: pad_choice_arg(args, "anchor_shape", &["rect", "circle"])?,
+        custom_clearance: pad_choice_arg(args, "custom_clearance", &["outline", "convexhull"])?,
+        ..PadShapeArgs::default()
+    };
+    match args.get("chamfer_corners") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            let mut corners = Vec::new();
+            for item in items {
+                let Some(corner) = item
+                    .as_str()
+                    .and_then(|name| CHAMFER_CORNERS.iter().find(|c| **c == name))
+                else {
+                    return Err((
+                        "chamfer_corners",
+                        format!("every entry must be one of {}", CHAMFER_CORNERS.join(", ")),
+                    ));
+                };
+                if corners.contains(corner) {
+                    return Err(("chamfer_corners", format!("'{corner}' is listed twice")));
+                }
+                corners.push(*corner);
+            }
+            if corners.is_empty() {
+                return Err((
+                    "chamfer_corners",
+                    "name at least one corner; a chamfered rectangle without one is a plain rectangle"
+                        .to_string(),
+                ));
+            }
+            corners.sort_by_key(|corner| CHAMFER_CORNERS.iter().position(|c| c == corner));
+            parsed.chamfer_corners = Some(corners);
+        }
+        Some(_) => {
+            return Err((
+                "chamfer_corners",
+                "expected an array of corner names".to_string(),
+            ))
+        }
+    }
+    match args.get("primitives") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err((
+                    "primitives",
+                    "a custom pad needs at least one polygon".to_string(),
+                ));
+            }
+            let mut polygons = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let Some(object) = item.as_object() else {
+                    return Err((
+                        "primitives",
+                        format!("primitives[{index}] must be an object"),
+                    ));
+                };
+                if let Some(key) = object
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "points" | "stroke_width_mm"))
+                {
+                    return Err((
+                        "primitives",
+                        format!("primitives[{index}].{key} is not a polygon field (points, stroke_width_mm)"),
+                    ));
+                }
+                let mut points = Vec::new();
+                for (at, point) in object
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                {
+                    match (
+                        point.get("x").and_then(Value::as_f64),
+                        point.get("y").and_then(Value::as_f64),
+                    ) {
+                        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => points.push((x, y)),
+                        _ => {
+                            return Err((
+                                "primitives",
+                                format!(
+                                    "primitives[{index}].points[{at}] needs finite numeric x and y"
+                                ),
+                            ))
+                        }
+                    }
+                }
+                if points.len() < 3 {
+                    return Err((
+                        "primitives",
+                        format!("primitives[{index}] needs at least 3 points"),
+                    ));
+                }
+                if doubled_area(&points).abs() < 1e-12 {
+                    return Err((
+                        "primitives",
+                        format!("primitives[{index}] encloses no area (its points are collinear)"),
+                    ));
+                }
+                let stroke_width_mm = match object.get("stroke_width_mm") {
+                    None | Some(Value::Null) => 0.0,
+                    Some(value) => match value.as_f64() {
+                        Some(width) if width.is_finite() && width >= 0.0 => width,
+                        _ => {
+                            return Err((
+                                "primitives",
+                                format!("primitives[{index}].stroke_width_mm must be a number of at least 0"),
+                            ))
+                        }
+                    },
+                };
+                polygons.push(PadPolygon {
+                    points,
+                    stroke_width_mm,
+                });
+            }
+            parsed.primitives = Some(polygons);
+        }
+        Some(_) => return Err(("primitives", "expected an array of polygons".to_string())),
+    }
+    Ok(parsed)
+}
+
+/// The children that make a `roundrect` pad a chamfered rectangle, as KiCad
+/// writes them: the corner radius ratio of the corners left square (0 for a
+/// plain chamfered rectangle), the chamfer ratio and the chamfered corners.
+pub(super) fn chamfer_children(rratio: f64, chamfer_ratio: f64, corners: &[&str]) -> Vec<String> {
+    vec![
+        format!("(roundrect_rratio {})", mm(rratio)),
+        format!("(chamfer_ratio {})", mm(chamfer_ratio)),
+        format!("(chamfer {})", corners.join(" ")),
+    ]
+}
+
+/// The `(options …)` and `(primitives …)` children of a custom pad. `indent`
+/// is the indentation of the pad's own children on a multi-line pad, `None`
+/// for a pad written on one line.
+pub(super) fn custom_children(
+    anchor: &str,
+    clearance: &str,
+    polygons: &[PadPolygon],
+    indent: Option<&str>,
+) -> Vec<String> {
+    let polygon_text = |polygon: &PadPolygon, inner: &str, deeper: &str| {
+        let points = polygon
+            .points
+            .iter()
+            .map(|(x, y)| format!("(xy {} {})", mm(*x), mm(*y)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        match indent {
+            Some(_) => format!(
+                "(gr_poly\n{deeper}(pts\n{deeper}\t{points}\n{deeper})\n{deeper}(width {})\n{deeper}(fill yes)\n{inner})",
+                mm(polygon.stroke_width_mm)
+            ),
+            None => format!(
+                "(gr_poly (pts {points}) (width {}) (fill yes))",
+                mm(polygon.stroke_width_mm)
+            ),
+        }
+    };
+    match indent {
+        Some(indent) => {
+            let inner = format!("{indent}\t");
+            let deeper = format!("{inner}\t");
+            let polygons = polygons
+                .iter()
+                .map(|polygon| format!("{inner}{}", polygon_text(polygon, &inner, &deeper)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            vec![
+                format!(
+                    "(options\n{inner}(clearance {clearance})\n{inner}(anchor {anchor})\n{indent})"
+                ),
+                format!("(primitives\n{polygons}\n{indent})"),
+            ]
+        }
+        None => vec![
+            format!("(options (clearance {clearance}) (anchor {anchor}))"),
+            format!(
+                "(primitives {})",
+                polygons
+                    .iter()
+                    .map(|polygon| polygon_text(polygon, "", ""))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        ],
+    }
+}
+
+/// What a pad's shape is, read from the pad as written: `chamfered_rect` for
+/// a `roundrect` that chamfers a corner, `custom` with its anchor and polygon
+/// count, or KiCad's own shape token.
+pub(super) fn pad_shape_report(pad: &konnect_sexp::SexpNode) -> Value {
+    let token = pad.get(3).and_then(|n| n.as_str()).unwrap_or("");
+    let size = pad
+        .find("size")
+        .map(|size| json!([size.get_f64(1), size.get_f64(2)]));
+    let corners: Vec<&str> = pad
+        .find("chamfer")
+        .and_then(|chamfer| chamfer.children())
+        .map(|children| children.iter().skip(1).filter_map(|c| c.as_str()).collect())
+        .unwrap_or_default();
+    let mut report = json!({
+        "number": pad.get(1).and_then(|n| n.as_str()),
+        "shape": token,
+        "size": size,
+    });
+    if let Some(ratio) = pad.find_f64("roundrect_rratio") {
+        report["roundrect_rratio"] = json!(ratio);
+    }
+    if token == "roundrect" && !corners.is_empty() {
+        report["shape"] = json!("chamfered_rect");
+        report["chamfer_ratio"] = json!(pad.find_f64("chamfer_ratio"));
+        report["chamfer_corners"] = json!(corners);
+    }
+    if token == "custom" {
+        let options = pad.find("options");
+        report["anchor_shape"] = json!(options.and_then(|o| o.find_str("anchor")));
+        report["custom_clearance"] = json!(options.and_then(|o| o.find_str("clearance")));
+        report["primitive_count"] = json!(pad
+            .find("primitives")
+            .and_then(|p| p.children())
+            .map_or(0, |children| children.len().saturating_sub(1)));
+    }
+    report
 }
 
 /// Read a footprint file, proving its root is a footprint.
@@ -315,6 +701,41 @@ async fn handle_add_footprint_pad(
             "a circle pad needs equal width and height",
         ));
     }
+    let shape_args = match pad_shape_args(args) {
+        Ok(parsed) => parsed,
+        Err((field, reason)) => return Ok(invalid_arg(field, &reason)),
+    };
+    if shape_args.has_chamfer() && shape != "chamfered_rect" {
+        return Ok(invalid_arg(
+            shape_args.first_chamfer_field(),
+            "applies only to shape 'chamfered_rect'",
+        ));
+    }
+    if shape_args.has_custom() && shape != "custom" {
+        return Ok(invalid_arg(
+            shape_args.first_custom_field(),
+            "applies only to shape 'custom'",
+        ));
+    }
+    if shape == "chamfered_rect" && shape_args.chamfer_corners.is_none() {
+        return Ok(invalid_arg(
+            "chamfer_corners",
+            "is required for shape 'chamfered_rect': name the corners to cut",
+        ));
+    }
+    if shape == "custom" && shape_args.primitives.is_none() {
+        return Ok(invalid_arg(
+            "primitives",
+            "is required for shape 'custom': give at least one polygon",
+        ));
+    }
+    let anchor = shape_args.anchor_shape.unwrap_or("rect");
+    if shape == "custom" && anchor == "circle" && (width - height).abs() > 1e-9 {
+        return Ok(invalid_arg(
+            "height",
+            "a circular anchor needs equal width and height",
+        ));
+    }
     let optional = |field: &str| -> Result<Option<f64>, CallToolResult> {
         match args.get(field) {
             None | Some(Value::Null) => Ok(None),
@@ -325,20 +746,16 @@ async fn handle_add_footprint_pad(
                 .ok_or_else(|| invalid_arg(field, "expected a finite number")),
         }
     };
-    let (rotation, drill, ratio, mask, paste) = match (
+    let (rotation, drill, mask, paste) = match (
         optional("rotation"),
         optional("drill"),
-        optional("roundrect_rratio"),
         optional("solder_mask_margin"),
         optional("solder_paste_margin"),
     ) {
-        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => (a.unwrap_or(0.0), b, c, d, e),
-        (Err(e), ..)
-        | (_, Err(e), ..)
-        | (_, _, Err(e), ..)
-        | (_, _, _, Err(e), _)
-        | (.., Err(e)) => return Ok(e),
+        (Ok(a), Ok(b), Ok(c), Ok(d)) => (a.unwrap_or(0.0), b, c, d),
+        (Err(e), ..) | (_, Err(e), ..) | (_, _, Err(e), _) | (.., Err(e)) => return Ok(e),
     };
+    let ratio = shape_args.roundrect_rratio;
     let drilled = matches!(pad_type, "thru_hole" | "np_thru_hole");
     match (drilled, drill) {
         (true, None) => return Ok(invalid_arg("drill", "is required for a through-hole pad")),
@@ -353,14 +770,11 @@ async fn handle_add_footprint_pad(
         (false, Some(_)) => return Ok(invalid_arg("drill", "applies only to through-hole pads")),
         _ => {}
     }
-    if ratio.is_some() && shape != "roundrect" {
+    if ratio.is_some() && !matches!(shape, "roundrect" | "chamfered_rect") {
         return Ok(invalid_arg(
             "roundrect_rratio",
-            "applies only to shape 'roundrect'",
+            "applies only to shapes 'roundrect' and 'chamfered_rect'",
         ));
-    }
-    if ratio.is_some_and(|r| !(0.0..=0.5).contains(&r)) {
-        return Ok(invalid_arg("roundrect_rratio", "must be between 0 and 0.5"));
     }
     let layers: Vec<String> = match args.get("layers") {
         None | Some(Value::Null) => match pad_type {
@@ -430,7 +844,16 @@ async fn handle_add_footprint_pad(
         ));
     }
 
-    let mut lines = vec![format!("\t(pad {} {pad_type} {shape}", quote(&number))];
+    // KiCad writes a chamfered rectangle as a `roundrect` that chamfers.
+    let shape_token = if shape == "chamfered_rect" {
+        "roundrect"
+    } else {
+        shape
+    };
+    let mut lines = vec![format!(
+        "\t(pad {} {pad_type} {shape_token}",
+        quote(&number)
+    )];
     lines.push(if rotation == 0.0 {
         format!("\t\t(at {} {})", mm(x), mm(y))
     } else {
@@ -457,16 +880,38 @@ async fn handle_add_footprint_pad(
             mm(ratio.unwrap_or(0.25))
         ));
     }
+    if shape == "chamfered_rect" {
+        let corners = shape_args.chamfer_corners.as_deref().unwrap_or_default();
+        for child in chamfer_children(
+            ratio.unwrap_or(0.0),
+            shape_args.chamfer_ratio.unwrap_or(0.2),
+            corners,
+        ) {
+            lines.push(format!("\t\t{child}"));
+        }
+    }
     if let Some(mask) = mask {
         lines.push(format!("\t\t(solder_mask_margin {})", mm(mask)));
     }
     if let Some(paste) = paste {
         lines.push(format!("\t\t(solder_paste_margin {})", mm(paste)));
     }
+    if shape == "custom" {
+        let polygons = shape_args.primitives.as_deref().unwrap_or_default();
+        let clearance = shape_args.custom_clearance.unwrap_or("outline");
+        for child in custom_children(anchor, clearance, polygons, Some("\t\t")) {
+            lines.push(format!("\t\t{child}"));
+        }
+    }
     let uuid = new_uuid();
     lines.push(format!("\t\t(uuid \"{uuid}\")"));
     lines.push("\t)".to_string());
-    let pad = lines.join("\n");
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let pad = lines.join("\n").replace('\n', newline);
 
     // After the last pad when there is one, so pads stay together; otherwise
     // before the footprint's closing parenthesis.
@@ -477,19 +922,29 @@ async fn handle_add_footprint_pad(
         .unwrap_or_else(|| content.trim_end().len().saturating_sub(1));
     let (head, tail) = content.split_at(insert_at);
     let after = if pads.is_empty() {
-        format!("{}\n{pad}\n{tail}", head.trim_end())
+        format!("{}{newline}{pad}{newline}{tail}", head.trim_end())
     } else {
-        format!("{head}\n{pad}{tail}")
+        format!("{head}{newline}{pad}{tail}")
     };
     parse_sexp(&after).map_err(|error| {
         anyhow::anyhow!("refusing to write: footprint would not parse ({error})")
     })?;
-    write_atomic(&path, &after)?;
+    // Refused if the footprint changed since it was read.
+    konnect_sexp::write_atomic_if_unchanged(&path, &content, &after)?;
     let saved = std::fs::read_to_string(&path)?;
     let now = named_children(&saved, "footprint", "pad");
+    let written = now.iter().find_map(|(_, start, end)| {
+        let node = parse_sexp(&saved[*start..*end]).ok()?;
+        (node.find_str("uuid") == Some(uuid.as_str())).then_some(node)
+    });
+    let Some(written) = written.filter(|_| now.len() == pads.len() + 1) else {
+        anyhow::bail!("pad is missing from {} after the write", path.display());
+    };
+    let shape_read_back = pad_shape_report(&written);
     anyhow::ensure!(
-        now.len() == pads.len() + 1 && saved.contains(&uuid),
-        "pad is missing from {} after the write",
+        shape_read_back["shape"] == json!(shape),
+        "pad '{number}' reads back as shape {} from {}, not {shape}",
+        shape_read_back["shape"],
         path.display()
     );
     Ok(CallToolResult::json(&json!({
@@ -498,7 +953,8 @@ async fn handle_add_footprint_pad(
         "uuid": uuid,
         "pad_count": now.len(),
         "layers": layers,
-        "property": property
+        "property": property,
+        "shape": shape_read_back
     })))
 }
 
@@ -568,7 +1024,7 @@ async fn handle_delete_footprint_pad(
 }
 
 /// Read a symbol library, proving its root is one.
-fn read_symbol_library(path: &Path, field: &str) -> Result<String, CallToolResult> {
+pub(super) fn read_symbol_library(path: &Path, field: &str) -> Result<String, CallToolResult> {
     if !has_extension(path, "kicad_sym") {
         return Err(invalid_arg(field, "must be a .kicad_sym file"));
     }
@@ -726,7 +1182,7 @@ async fn handle_edit_symbol_properties(
 }
 
 /// The parent a derived symbol names with `(extends "PARENT")`, if any.
-fn extends_of(block: &str) -> Option<String> {
+pub(super) fn extends_of(block: &str) -> Option<String> {
     parse_sexp(block)
         .ok()?
         .find("extends")?
@@ -910,5 +1366,172 @@ mod tests {
         let block = r#"(property "Na\"me" "va\\lue" (at 0 0 0))"#;
         let (start, end) = nth_string_range(block, 1).unwrap();
         assert_eq!(&block[start..end], r#""va\\lue""#);
+    }
+
+    const C_0603: &str = include_str!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod");
+
+    fn ctx() -> ToolContext {
+        ToolContext::new(
+            crate::tools::ServerConfig {
+                kicad_cli: String::new(),
+                kicad_binary: String::new(),
+                ipc_address: String::new(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    fn answer(result: &CallToolResult) -> Value {
+        match &result.content[0] {
+            crate::mcp::protocol::ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("unexpected content {other:?}"),
+        }
+    }
+
+    fn footprint() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("C.kicad_mod");
+        std::fs::write(&path, C_0603).unwrap();
+        (dir, path)
+    }
+
+    fn pad(path: &Path, extra: Value) -> Value {
+        let mut args = json!({
+            "footprint_path": path, "number": "5", "type": "smd",
+            "x": 0, "y": 2, "width": 1, "height": 0.8
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args
+    }
+
+    #[tokio::test]
+    async fn a_chamfered_pad_is_written_the_way_kicad_writes_one() {
+        let (_dir, path) = footprint();
+        let result = handle_add_footprint_pad(
+            &pad(&path, json!({ "shape": "chamfered_rect", "chamfer_ratio": 0.25, "chamfer_corners": ["bottom_right", "top_left"] })),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{:?}", result.content);
+        let shape = &answer(&result)["shape"];
+        assert_eq!(shape["shape"], "chamfered_rect");
+        assert_eq!(
+            shape["chamfer_corners"],
+            json!(["top_left", "bottom_right"])
+        );
+        assert_eq!(shape["roundrect_rratio"], 0.0);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("(pad \"5\" smd roundrect"), "{saved}");
+        assert!(saved.contains("\t\t(roundrect_rratio 0)\n\t\t(chamfer_ratio 0.25)\n\t\t(chamfer top_left bottom_right)"), "{saved}");
+    }
+
+    #[tokio::test]
+    async fn a_custom_pad_carries_its_anchor_and_polygons() {
+        let (_dir, path) = footprint();
+        let result = handle_add_footprint_pad(
+            &pad(&path, json!({
+                "shape": "custom", "anchor_shape": "circle", "width": 0.5, "height": 0.5,
+                "custom_clearance": "convexhull",
+                "primitives": [
+                    { "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 0 }, { "x": 1, "y": 1 }], "stroke_width_mm": 0.05 },
+                    { "points": [{ "x": 0, "y": 0 }, { "x": -1, "y": 0 }, { "x": -1, "y": -1 }] }
+                ]
+            })),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{:?}", result.content);
+        let shape = &answer(&result)["shape"];
+        assert_eq!(shape["shape"], "custom");
+        assert_eq!(shape["anchor_shape"], "circle");
+        assert_eq!(shape["custom_clearance"], "convexhull");
+        assert_eq!(shape["primitive_count"], 2);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains(
+                "\t\t(options\n\t\t\t(clearance convexhull)\n\t\t\t(anchor circle)\n\t\t)"
+            ),
+            "{saved}"
+        );
+        assert!(saved.contains("\t\t\t(gr_poly\n\t\t\t\t(pts\n\t\t\t\t\t(xy 0 0) (xy 1 0) (xy 1 1)\n\t\t\t\t)\n\t\t\t\t(width 0.05)\n\t\t\t\t(fill yes)\n\t\t\t)"), "{saved}");
+    }
+
+    #[tokio::test]
+    async fn shape_arguments_on_the_wrong_shape_are_refused_without_writing() {
+        let (_dir, path) = footprint();
+        let triangle =
+            json!([{ "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 0 }, { "x": 1, "y": 1 }] }]);
+        for (extra, field) in [
+            (
+                json!({ "shape": "rect", "chamfer_corners": ["top_left"] }),
+                "chamfer_corners",
+            ),
+            (
+                json!({ "shape": "rect", "chamfer_ratio": 0.2 }),
+                "chamfer_ratio",
+            ),
+            (json!({ "shape": "chamfered_rect" }), "chamfer_corners"),
+            (
+                json!({ "shape": "chamfered_rect", "chamfer_corners": [] }),
+                "chamfer_corners",
+            ),
+            (
+                json!({ "shape": "chamfered_rect", "chamfer_corners": ["top_left", "top_left"] }),
+                "chamfer_corners",
+            ),
+            (
+                json!({ "shape": "chamfered_rect", "chamfer_corners": ["middle"] }),
+                "chamfer_corners",
+            ),
+            (
+                json!({ "shape": "chamfered_rect", "chamfer_corners": ["top_left"], "chamfer_ratio": 0.6 }),
+                "chamfer_ratio",
+            ),
+            (
+                json!({ "shape": "oval", "roundrect_rratio": 0.1 }),
+                "roundrect_rratio",
+            ),
+            (
+                json!({ "shape": "rect", "primitives": triangle }),
+                "primitives",
+            ),
+            (
+                json!({ "shape": "roundrect", "anchor_shape": "rect" }),
+                "anchor_shape",
+            ),
+            (json!({ "shape": "custom" }), "primitives"),
+            (json!({ "shape": "custom", "primitives": [] }), "primitives"),
+            (
+                json!({ "shape": "custom", "primitives": [{ "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 0 }] }] }),
+                "primitives",
+            ),
+            (
+                json!({ "shape": "custom", "primitives": [{ "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 0 }, { "x": 2, "y": 0 }] }] }),
+                "primitives",
+            ),
+            (
+                json!({ "shape": "custom", "anchor_shape": "circle", "primitives": triangle }),
+                "height",
+            ),
+        ] {
+            let result = handle_add_footprint_pad(&pad(&path, extra.clone()), &ctx())
+                .await
+                .unwrap();
+            assert!(result.is_error, "{extra} was accepted");
+            assert_eq!(answer(&result)["error"]["field"], field, "{extra}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                C_0603,
+                "{extra} wrote"
+            );
+        }
     }
 }

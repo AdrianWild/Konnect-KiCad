@@ -134,6 +134,15 @@ async fn main() -> Result<()> {
         .init();
 
     info!("Konnect v{} starting", env!("CARGO_PKG_VERSION"));
+    // Lock files are created per document and per KiCad endpoint and were
+    // never removed. Clear the old, unheld ones in the background.
+    std::thread::spawn(|| {
+        match konnect_sexp::prune_stale_locks(std::time::Duration::from_secs(7 * 24 * 3600)) {
+            Ok(0) => {}
+            Ok(removed) => info!("removed {removed} stale lock file(s)"),
+            Err(error) => tracing::debug!("stale lock cleanup skipped: {error}"),
+        }
+    });
     ipc_source.log(&config.ipc_address);
 
     // Name the configuration that actually started this process. A user whose

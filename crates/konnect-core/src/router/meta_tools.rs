@@ -212,9 +212,11 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
             name: "load_toolset".to_string(),
             description:
                 "Load a toolset by name so its tools appear in tools/list and can be called. \
-                 Returns the list of tools that were added. Use list_toolboxes() first to \
-                 see valid names. Pass an array to load several toolsets in one call -- \
-                 cheaper, one tools/list refresh."
+                 Returns the names of the tools that were added; their descriptions and \
+                 arguments arrive through tools/list (pass include_descriptions to have the \
+                 descriptions repeated here). Use list_toolboxes() first to see valid names. \
+                 Pass an array to load several toolsets in one call -- cheaper, one \
+                 tools/list refresh."
                     .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -225,6 +227,11 @@ pub fn meta_tool_descriptions_for(reload_enabled: bool) -> Vec<McpToolDescriptio
                             {"type": "array", "items": {"type": "string"}}
                         ],
                         "description": "Toolset name (e.g. 'sch_components', 'pcb_routing'), or an array of names"
+                    },
+                    "include_descriptions": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Repeat each tool's description in the reply. Off by default: the descriptions already arrive through tools/list, and repeating them cost about 2,000 tokens per load"
                     }
                 },
                 "required": ["name"]
@@ -542,15 +549,20 @@ async fn handle_list_toolboxes(ctx: &std::sync::Arc<ToolContext>) -> CallToolRes
 }
 
 async fn handle_load_toolset(args: &Value, ctx: &std::sync::Arc<ToolContext>) -> CallToolResult {
+    let with_descriptions = args["include_descriptions"].as_bool().unwrap_or(false);
+    let entry = |t: &crate::tools::ToolDef| {
+        if with_descriptions {
+            json!({ "name": t.name, "description": t.description })
+        } else {
+            json!({ "name": t.name })
+        }
+    };
     match &args["name"] {
         // Legacy single-name form: result shape is byte-identical to the
         // pre-batch behavior (`loaded` is a string, `tools` echoes descriptions).
         Value::String(name) => match ctx.router.load(name).await {
             Some(tools) => {
-                let tool_list: Vec<Value> = tools
-                    .iter()
-                    .map(|t| json!({ "name": t.name, "description": t.description }))
-                    .collect();
+                let tool_list: Vec<Value> = tools.iter().map(entry).collect();
                 CallToolResult::json(&json!({
                     "loaded": name,
                     "tools_added": tools.len(),
@@ -583,11 +595,7 @@ async fn handle_load_toolset(args: &Value, ctx: &std::sync::Arc<ToolContext>) ->
                     Some(tools) => {
                         loaded.push(name.clone());
                         tools_added += tools.len();
-                        tool_list.extend(
-                            tools
-                                .iter()
-                                .map(|t| json!({ "name": t.name, "description": t.description })),
-                        );
+                        tool_list.extend(tools.iter().map(entry));
                     }
                     None => errors.push(format!(
                         "Unknown toolset '{}'. Call list_toolboxes() to see valid names.",

@@ -7,12 +7,11 @@
 //! explicit resolution.
 
 use crate::writer::{
-    ensure_kicad_design_document_is_closed, open_document_lock, read_string_unlocked,
+    acquire_document_lock, ensure_kicad_design_document_is_closed, read_string_unlocked,
     sync_parent_directory, write_atomic_unlocked, write_new_atomic_unlocked,
-    write_new_atomic_unlocked_private,
+    write_new_atomic_unlocked_private, LockMode,
 };
 use crate::SexpError;
-use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -644,9 +643,10 @@ fn normalize_target(root: &Path, path: &Path) -> Result<PathBuf, SexpError> {
 fn lock_entries(root: &Path, entries: &[JournalEntry]) -> Result<Vec<std::fs::File>, SexpError> {
     let mut locks = Vec::with_capacity(entries.len());
     for entry in entries {
-        let lock = open_document_lock(&root.join(&entry.path))?;
-        <std::fs::File as FileExt>::lock(&lock)?;
-        locks.push(lock);
+        locks.push(acquire_document_lock(
+            &root.join(&entry.path),
+            LockMode::Exclusive,
+        )?);
     }
     Ok(locks)
 }

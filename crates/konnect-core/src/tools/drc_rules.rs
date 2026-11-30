@@ -294,6 +294,34 @@ const MAX_RULES_CHECKED_SINGLY: usize = 15;
 /// KiCad loaded the file; none mean it rejected it. `None` means the question
 /// could not be put (no usable kicad-cli), which is not an answer either way.
 async fn kicad_accepts(cli: &str, rules: &str) -> Option<bool> {
+    // KiCad's verdict depends only on the rules text and the kicad-cli asked,
+    // so it is remembered: listing rules used to run kicad-cli (about 1.2 s)
+    // on every call even when nothing had changed. A run that could not happen
+    // (`None`) is not remembered.
+    use sha2::{Digest, Sha256};
+    static VERDICTS: std::sync::Mutex<Option<std::collections::HashMap<(String, String), bool>>> =
+        std::sync::Mutex::new(None);
+    let key = (
+        cli.to_string(),
+        format!("{:x}", Sha256::digest(rules.as_bytes())),
+    );
+    if let Some(known) = VERDICTS
+        .lock()
+        .ok()
+        .and_then(|cache| cache.as_ref().and_then(|cache| cache.get(&key).copied()))
+    {
+        return Some(known);
+    }
+    let verdict = kicad_accepts_uncached(cli, rules).await;
+    if let (Some(verdict), Ok(mut cache)) = (verdict, VERDICTS.lock()) {
+        cache
+            .get_or_insert_with(Default::default)
+            .insert(key, verdict);
+    }
+    verdict
+}
+
+async fn kicad_accepts_uncached(cli: &str, rules: &str) -> Option<bool> {
     let scratch = tempfile::tempdir().ok()?;
     let board = scratch.path().join("canary.kicad_pcb");
     let report = scratch.path().join("canary.json");

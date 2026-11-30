@@ -165,6 +165,65 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_route_specctra_dsn(args, ctx).await }
         ),
+        tool!(
+            "export_board_dsn",
+            "Export a Specctra DSN of any board for autorouting, with KiCad's own exporter (the \
+             same as File > Export > Specctra DSN), run through KiCad's Python on a private copy. \
+             Handles any layer count, parts on both sides, curved outlines and cutouts, copper \
+             zones (as planes) and existing routing. Reads the board open in KiCad, unsaved \
+             edits included, or the saved file. 'unrouted_nets' leaves nets out of the routing \
+             job (their pads stay as obstacles); use it for plane nets, then fanout_plane_pads. \
+             Route the result with route_specctra_dsn and bring it back with \
+             import_specctra_session. Without KiCad's Python (KiCad 11 drops it), Konnect writes \
+             the DSN itself from the live board.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "The .kicad_pcb" },
+                    "output_path": { "type": "string", "description": "The .dsn to write" },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Replace output_path if it exists" },
+                    "unrouted_nets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Nets the autorouter should leave alone, e.g. ['GND'] for a ground plane"
+                    },
+                    "exporter": { "type": "string", "enum": ["auto", "kicad", "konnect"], "default": "auto", "description": "'kicad': KiCad's own exporter through KiCad's Python. 'konnect': Konnect's writer from KiCad's live board data (board must be open in KiCad; works on KiCad 11, which drops the Python module). 'auto': KiCad's when its Python is available, else Konnect's." },
+                    "board_source": crate::tools::board_source::board_source_schema()
+                },
+                "required": ["board", "output_path"]
+            }),
+            |args, ctx| async move {
+                crate::tools::autoroute::handle_export_board_dsn(args, ctx).await
+            }
+        )
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
+        tool!(
+            "import_specctra_session",
+            "Import a Freerouting (or any Specctra) .ses onto the board open in KiCad, as one \
+             step Ctrl+Z undoes. Works for any board and any DSN: no Konnect manifest is needed. \
+             Never moves a footprint (the session's placement section is ignored), skips routing \
+             already on the board and fixed wiring, and refuses before changing anything when a \
+             net or layer is not on the board or the routing does not land on the board's pads. \
+             mode 'add' keeps existing routing; 'replace' first removes the unlocked tracks and \
+             vias of every net the session routes (locked routing stays). Run with dry_run first. \
+             The board is not saved.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "The .kicad_pcb open in KiCad" },
+                    "ses_path": { "type": "string", "description": "The routed .ses file" },
+                    "mode": { "type": "string", "enum": ["add", "replace"], "default": "add" },
+                    "via_drill_mm": { "type": "number", "description": "Drill for a via padstack whose name does not carry one. KiCad's exporter writes it into the name (Via[0-1]_600:300_um), so this is only needed for hand-built DSNs." },
+                    "skip_unknown_nets": { "type": "boolean", "default": false, "description": "Leave out routing on nets the board no longer has (and name them) instead of refusing the import" },
+                    "dry_run": { "type": "boolean", "default": false, "description": "Report what would be created and removed without changing the board" }
+                },
+                "required": ["board", "ses_path"]
+            }),
+            |args, ctx| async move {
+                crate::tools::autoroute::handle_import_specctra_session(args, ctx).await
+            }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
     ]
 }
 

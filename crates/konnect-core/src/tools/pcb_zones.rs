@@ -45,7 +45,13 @@ where
             Err(konnect_ipc::IpcFailure::Target { error, .. }) => {
                 Err(crate::tools::ipc_target_error_result(&error))
             }
-            Err(konnect_ipc::IpcFailure::Rejected(message)) => Err(CallToolResult::error(message)),
+            Err(konnect_ipc::IpcFailure::Rejected(message)) => {
+                Err(CallToolResult::error(if message.contains("AS_BUSY") {
+                    crate::tools::live_board_failure_text(&message)
+                } else {
+                    message
+                }))
+            }
             Err(konnect_ipc::IpcFailure::Recovered(message)) => {
                 Err(crate::tools::ipc_recovered_result(&message))
             }
@@ -160,6 +166,66 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { super::pcb_routing::handle_delete_zone(args, ctx).await }
         )
         .with_board_access(BoardAccess::LiveOnly),
+        tool!(
+            "fanout_plane_pads",
+            "Join surface-mount pads to their plane: for every SMD pad of the named nets that \
+             is not already connected (by a track, a via on the pad, or a zone of its net on its \
+             own layer), add a short track and a through via that lands inside a zone of the \
+             same net on another copper layer. Each via is placed at the nearest spot, outward \
+             from the footprint first, that is inside the board outline and clears every other \
+             net's pads, tracks and vias; a smaller fallback via, and a via in the pad, can be \
+             allowed for crowded pads. Vias go on the plane's fill as KiCad last computed it, \
+             so refill zones first if it may be stale. Use it after autorouting with the plane nets left out \
+             (export_board_dsn's unrouted_nets): Freerouting does not connect SMD pads to a \
+             plane. One undo step; run with dry_run first, then refill zones and run_drc.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb file open in KiCad" },
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Plane nets, e.g. ['GND', '+3V3']" },
+                    "via_size_mm": { "type": "number", "default": 0.6 },
+                    "via_drill_mm": { "type": "number", "default": 0.3 },
+                    "track_width_mm": { "type": "number", "default": 0.3 },
+                    "clearance_mm": { "type": "number", "default": 0.2, "description": "Copper clearance to other nets" },
+                    "edge_clearance_mm": { "type": "number", "default": 0.5, "description": "Copper clearance to the board edge" },
+                    "max_distance_mm": { "type": "number", "default": 1.5, "description": "How far beyond the pad edge to look for a via spot" },
+                    "fallback_via_size_mm": { "type": "number", "description": "A smaller via tried where the main one does not fit (with fallback_via_drill_mm)" },
+                    "fallback_via_drill_mm": { "type": "number", "description": "Drill of the fallback via" },
+                    "via_in_pad": { "type": "boolean", "default": false, "description": "Where no via fits beside a pad, place it in the pad, with no track. Needs filled and capped vias (via-in-pad) from the fabricator" },
+                    "dry_run": { "type": "boolean", "default": false, "description": "List the vias it would place without changing the board" }
+                },
+                "required": ["board", "nets"]
+            }),
+            |args, ctx| async move { super::autoroute::handle_fanout_plane_pads(args, ctx).await }
+        )
+        .with_board_access(BoardAccess::LiveOnly),
+        tool!(
+            "set_teardrops",
+            "Add or remove teardrops on a closed board, built by KiCad itself: switches KiCad's \
+             teardrop settings on (or off) for the chosen pads and vias with KiCad's own Python, \
+             then has kicad-cli refill the zones, which runs KiCad's teardrop generator and its \
+             DRC, and writes the result back only if the board did not change meanwhile. KiCad \
+             keeps them up to date on every later refill. Refuses a board open in KiCad, whose \
+             API cannot set this (use Edit > Edit Teardrops there). Defaults are KiCad's: \
+             length half the pad size up to 1 mm, width the pad's up to 2 mm. KiCad 10 only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "The .kicad_pcb, closed in KiCad" },
+                    "action": { "type": "string", "enum": ["add", "remove"], "default": "add" },
+                    "on": { "type": "string", "enum": ["both", "vias", "pads"], "default": "both" },
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Only these nets (default: all)" },
+                    "length_ratio": { "type": "number", "default": 0.5, "description": "Length as a fraction of the pad size" },
+                    "max_length_mm": { "type": "number", "default": 1.0 },
+                    "width_ratio": { "type": "number", "default": 1.0, "description": "Width as a fraction of the pad size" },
+                    "max_width_mm": { "type": "number", "default": 2.0 },
+                    "curved": { "type": "boolean", "default": false, "description": "Curved edges instead of straight" }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { super::teardrops::handle_set_teardrops(args, ctx).await }
+        )
+        .with_board_access(BoardAccess::ClosedBoardOnly),
     ]
 }
 

@@ -3,6 +3,68 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: leaner replies from load_toolset and query_traces (minor release)
+
+- `load_toolset`: each entry in `tools` is `{name}`; the `description` field is
+  gone unless `include_descriptions: true` is passed. Descriptions still arrive
+  through `tools/list`.
+- `query_traces`: returns at most `limit` tracks (default 100, up to 5000)
+  starting at `offset`, and adds `by_layer`, `offset`, `returned` and
+  `truncated`. `count` is still the total that matched. Pass `limit: 5000` for
+  the old behaviour on boards up to that size.
+
+## Unreleased: layers, saving, pads and live-call routing (minor release)
+
+- `add_layer`:
+  - `layer_name` is no longer required; `copper_layer_count` (even, 2 to 32)
+    may be given instead or as well.
+  - On a board open in KiCad the change is now made live through KiCad's API;
+    before, the tool was file-only (`ClosedBoardOnly`). A closed board is still
+    edited as a file.
+  - Naming an inner copper layer raises the copper count to the even number
+    that includes it, so `In1.Cu` on a two-layer board adds `In1.Cu` and
+    `In2.Cu`.
+  - Lowering the copper count is refused.
+  - The reply is `{source, added_layers, copper_layer_count, changed, note}`.
+    It was `{added_layer, id, type}`.
+- `save_project`:
+  - Takes an optional `board`.
+  - The reply is now JSON, `{saved, success}`, instead of the text "Board
+    saved successfully."
+- `add_footprint_pad` (additive) and `edit_footprint_pad`:
+  - `shape` accepts `chamfered_rect` and `custom`.
+  - New arguments: `chamfer_ratio`, `chamfer_corners`, `anchor_shape`,
+    `custom_clearance`, `primitives`. `roundrect_rratio` is also accepted on
+    `edit_footprint_pad`.
+  - `edit_footprint_pad` used to refuse `shape: "custom"` and now accepts it.
+  - `edit_footprint_pad`'s reply always includes a `pads` array read back from
+    the file.
+- `fanout_plane_pads` places a via only on the plane's main filled copper, as
+  KiCad last filled it. A pad it placed next to a cut-off island
+  before is now reported as not done.
+- Live board tools: when the configured KiCad does not have the board open,
+  Konnect asks the other KiCad instances and uses the one that does. A board
+  open in two KiCads is refused, where before the configured one answered.
+  Live calls to one KiCad now wait for each other, for up to 5 minutes, then
+  fail with nothing sent.
+
+## Unreleased: bulk schematic deletes reply with counts (minor release)
+
+`batch_delete` and `batch_delete_schematic_components` no longer list every
+affected UUID by default. A delete of a few hundred wires returned each UUID
+twice, in `deleted` and in `deleted_item_uuids`, and the reply cost the caller
+more context than the request.
+
+- Removed: `deleted`, the combined list of references and UUIDs. Use
+  `deleted_references` for the references; the deleted item UUIDs are the ones
+  the caller sent, less any named in `errors`.
+- Added: `deleted_references` and `deleted_item_count`.
+- Unchanged: `deleted_count`, `deleted_components[].reference`,
+  `deleted_components[].deleted_units`, every `*_count` field and `errors`.
+- Now only with `verbose: true`: `deleted_item_uuids`,
+  `deleted_components[].deleted_unit_uuids`, `removed_no_connect_uuids`,
+  `junctions_added_uuids` and `junctions_pruned_uuids`.
+
 ## Unreleased: kicad-cli export surface, schematic flags, and live via/zone tools (minor release)
 
 Additive unless stated. Forty-three tools and three toolsets (`pcb_zones`,

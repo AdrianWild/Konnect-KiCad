@@ -123,6 +123,36 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_export_pdf(args, ctx).await }
         ),
         tool!(
+            "export_schematic_plot",
+            "Plot a schematic to DXF (for mechanical CAD) or PostScript using kicad-cli: one file \
+             per sheet in `output_dir` — `<stem>.<ext>` for the root sheet, `<stem>-<sheet \
+             name>.<ext>` for each sub-sheet — replacing files of the same name. Every file must \
+             be a complete DXF or PostScript document before any is published, and a run that \
+             writes no file is an error. `all_sheets` false plots the root sheet only. Refuses \
+             `no_background_color` with DXF, which has no background. HPGL is not offered: \
+             KiCad 10 no longer plots it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to the root .kicad_sch file" },
+                    "output_dir": { "type": "string", "description": "Directory to write the plot files into; created if missing" },
+                    "format": { "type": "string", "enum": ["dxf", "ps"], "description": "'dxf' (DXF, for mechanical CAD) or 'ps' (PostScript)" },
+                    "black_and_white": { "type": "boolean", "default": false, "description": "Plot in black and white" },
+                    "theme": { "type": "string", "description": "KiCad colour theme name; default: the schematic's own setting" },
+                    "default_font": { "type": "string", "description": "Font for text that does not name one; default: KiCad's stroke font" },
+                    "exclude_drawing_sheet": { "type": "boolean", "default": false, "description": "Leave out the drawing sheet (border and title block)." },
+                    "no_background_color": { "type": "boolean", "default": false, "description": "PostScript only: do not paint a background colour, whatever the theme says." },
+                    "draw_hop_over": { "type": "boolean", "default": false, "description": "Draw hop-overs where wires cross without connecting." },
+                    "drawing_sheet": { "type": "string", "description": "Path to a .kicad_wks drawing sheet that overrides the project's." },
+                    "all_sheets": { "type": "boolean", "default": true, "description": "Plot every sheet of the hierarchy; false plots the root sheet only. (No page list is offered: kicad-cli 10.0.7 plots only the root sheet for any list it is given.)" },
+                    "variant": super::cli_ext::variant_schema(),
+                    "variables": super::cli_ext::variables_schema()
+                },
+                "required": ["schematic", "output_dir", "format"]
+            }),
+            |args, ctx| async move { handle_export_plot(args, ctx).await }
+        ),
+        tool!(
             "generate_netlist",
             "Generate a netlist file from the schematic using kicad-cli, in KiCad's own format or \
              for another tool: KiCad XML, SPICE (flat or with subcircuit models), CADSTAR, \
@@ -539,6 +569,61 @@ async fn handle_export_pdf(
         "exported": output_path.display().to_string(),
         "black_and_white": options.black_and_white,
         "all_sheets": options.all_sheets
+    })))
+}
+
+async fn handle_export_plot(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let sch_path = get_path(args, "schematic")?;
+    let output_dir = get_path(args, "output_dir")?;
+    let format = match args.get("format").and_then(|value| value.as_str()) {
+        Some(format) if super::cli_ext::SCHEMATIC_PLOT_FORMATS.contains(&format) => format,
+        _ => {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::InvalidArgument {
+                    field: "format".into(),
+                    reason: "must be 'dxf' or 'ps' (KiCad 10 no longer plots HPGL)".into(),
+                },
+                "Argument 'format' must be 'dxf' or 'ps'; KiCad 10 no longer plots HPGL",
+            ))
+        }
+    };
+    if !sch_path.is_file() {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::FileNotFound {
+                path: sch_path.display().to_string(),
+            },
+            format!("Schematic not found: {}", sch_path.display()),
+        ));
+    }
+    // Parsed before anything is created: a refused option must not leave an
+    // empty output directory behind.
+    let flags = match super::cli_ext::schematic_plot_export_flags_from(args, format) {
+        Ok(flags) => flags,
+        Err(error) => return Ok(error),
+    };
+    let files = super::cli_ext::export_schematic_plot(
+        &ctx.config.kicad_cli,
+        format,
+        &sch_path,
+        &output_dir,
+        &flags,
+    )
+    .await?;
+    let mut exported = Vec::with_capacity(files.len());
+    for file in &files {
+        exported.push(json!({
+            "path": file.display().to_string(),
+            "bytes": tokio::fs::metadata(file).await?.len()
+        }));
+    }
+    Ok(CallToolResult::json(&json!({
+        "format": format,
+        "output_dir": output_dir.display().to_string(),
+        "count": exported.len(),
+        "files": exported
     })))
 }
 
@@ -1685,7 +1770,8 @@ mod tests {
         assert!(names.contains(&"render_schematic_png"), "{names:?}");
         assert!(names.contains(&"set_visual_baseline"), "{names:?}");
         assert!(names.contains(&"compare_visual_baseline"), "{names:?}");
-        assert_eq!(names.len(), 10, "sch_export tool count");
+        assert!(names.contains(&"export_schematic_plot"), "{names:?}");
+        assert_eq!(names.len(), 11, "sch_export tool count");
     }
 
     #[tokio::test]
