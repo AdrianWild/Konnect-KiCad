@@ -100,9 +100,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "pcb_zones",
-        description: "Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts); fan surface-mount pads out to their plane; add or remove teardrops",
+        description: "Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts); fan surface-mount pads out to their plane; find pour pieces cut off from their net; add or remove teardrops",
         category: "pcb",
-        tool_count: 6,
+        tool_count: 7,
     },
     ToolsetMeta {
         name: "pcb_annotation",
@@ -142,9 +142,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "verification",
-        description: "DRC, markers in KiCad's DRC panel, design rules, custom DRC rules (length, skew, diff-pair, via count, disallow), DRC/ERC severities, layer constraints, clearance checks, KiCAD UI control (ERC is in sch_export)",
+        description: "DRC, markers in KiCad's DRC panel, design rules, custom DRC rules (length, skew, diff-pair, via count, disallow), DRC/ERC severities, layer constraints, clearance checks, why a pad cannot be routed, KiCAD UI control (ERC is in sch_export)",
         category: "verification",
-        tool_count: 15,
+        tool_count: 16,
     },
     ToolsetMeta {
         name: "config",
@@ -154,9 +154,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "design_review",
-        description: "AI-powered design audits: decoupling, connections, power rails, DFM, BOM health",
+        description: "AI-powered design audits: decoupling, connections, power rails, DFM, BOM health, differential-pair order",
         category: "review",
-        tool_count: 6,
+        tool_count: 7,
     },
     ToolsetMeta {
         name: "templates",

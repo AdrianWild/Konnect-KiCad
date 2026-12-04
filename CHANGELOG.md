@@ -4,11 +4,50 @@ Releases are versioned by date, `YYYY.M.D`
 (see [Versioning](docs/TESTING_AND_RELEASE.md#versioning)). Argument-level
 compatibility notes are in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
+## 2026.12.3
+
+Three analysis tools from routing a dense 4-layer board. The tool count grows
+from 288 to 291.
+
+### Added
+
+- `find_pour_fragments` (`pcb_zones`): pieces of a copper pour cut off from
+  the rest of their net, which KiCad's DRC reports only as an unconnected
+  zone at the zone's origin. Lists each group with its layer, position,
+  bounding box, area and pads; `add_vias` joins each group to the net's main
+  pour on another layer with one through via, in one undo step.
+- `audit_diff_pair_order` (`design_review`): differential pairs whose P and N
+  lines swap sides between two parts, so the routed pair has to cross itself.
+  Follows pairs through AC-coupling capacitors, and says when swapping two
+  series parts untwists both legs next to them.
+- `find_routing_blockers` (`verification`): why a pad cannot be routed. A grid
+  search from the pad on every copper layer, with vias, at the net's netclass
+  sizes. With room, it returns the path and the pours it would cut through;
+  without, it tries moving each nearby route (a via with its tracks counts as
+  one) and then pairs, and names what opens a way. When the other end of the
+  net is the one boxed in, it names that end's pads.
+
+### Verified
+
+- `find_pour_fragments` on a scratch board in a separate KiCad 10.0.7: the
+  piece KiCad's DRC reported only as "Zone [GND] on B.Cu / Zone [GND] on
+  F.Cu" was found with its pad, joined with one via, and KiCad's DRC then
+  reported no unconnected items and no new violations. On a routed 4-layer
+  board (103 pour pieces) it found nothing cut off, matching KiCad's DRC.
+- `audit_diff_pair_order` on the same 4-layer board: 22 pairs and 25 legs,
+  3 twisted. Each was checked by hand against the pad positions, as were
+  three legs whose routed tracks cross but whose placement is not twisted.
+- `find_routing_blockers` on the same board's unconnected pads, 0.4 to 0.9 s
+  each: on the dense back-side QFN it named the routing in each pin's way (for
+  U3.5 the HUB_DN1_TXN via and its tracks; for USB2_DM its own partner's
+  via), each confirmed against the board's copper; with finer rules it found
+  U3.5 a 1.7 mm path with one via onto its pour.
+
 ## 2026.11.30
 
 Autorouting for any board, the features 2026.11.26 listed as not implemented,
-and fixes for running more than one KiCad or AI session. The registry grows
-from 271 to 288 tools and from 24 to 25 toolsets.
+and fixes for running more than one KiCad or AI session. The tool count grows
+from 271 to 288, and the toolset count from 24 to 25.
 
 ### Added: autorouting for any board
 

@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "konnect"
-version = "2026.11.30"
+version = "2026.12.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -2632,7 +2632,7 @@ dependencies = [
 
 [[package]]
 name = "konnect-core"
-version = "2026.11.30"
+version = "2026.12.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "konnect-ipc"
-version = "2026.11.30"
+version = "2026.12.3"
 dependencies = [
  "anyhow",
  "konnect-sexp",
@@ -2686,7 +2686,7 @@ dependencies = [
 
 [[package]]
 name = "konnect-render"
-version = "2026.11.30"
+version = "2026.12.3"
 dependencies = [
  "anyhow",
  "image",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "konnect-schematic-editor"
-version = "2026.11.30"
+version = "2026.12.3"
 dependencies = [
  "konnect-sexp",
  "tempfile",
@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "konnect-sexp"
-version = "2026.11.30"
+version = "2026.12.3"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "konnect-vcs"
-version = "2026.11.30"
+version = "2026.12.3"
 dependencies = [
  "anyhow",
  "gix",

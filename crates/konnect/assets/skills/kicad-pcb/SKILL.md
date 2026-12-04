@@ -330,6 +330,11 @@ track. This works for any board; `export_specctra_dsn` / `apply_specctra_ses`
 are a stricter pair limited to two-layer, front-only boards with straight
 outlines and no zones.
 
+Before step 1, with placement done, run `audit_diff_pair_order`
+(`design_review`). A pair whose P and N swap sides between two parts has to
+cross itself; where it names two series parts to swap, swapping them is
+cheaper than any crossover.
+
 1. `export_board_dsn` with `unrouted_nets` set to the plane nets (e.g.
    `["GND"]`). Freerouting does not connect surface-mount pads to a plane, so
    those nets are joined in step 4 instead.
@@ -343,8 +348,15 @@ outlines and no zones.
 5. `refill_zones`, then `run_drc`. Compare the narrowest new track that step 3
    reports with the board's minimum track width: Freerouting narrows tracks to
    squeeze through gaps.
+6. If DRC reports a zone-to-zone unconnected item, new tracks have cut a pour
+   into pieces. `find_pour_fragments` (`pcb_zones`) says where each cut-off
+   piece is and which pads it carries; with `add_vias` (dry run first) it joins
+   each to the net's main pour with one via. Refill and run DRC again.
+7. For a pad left unrouted, `find_routing_blockers` (`verification`) says
+   whether there is room (and gives a path) or names the route to move. If it
+   says the other end is closed off, run it on the pads it names.
 
-Each of steps 3 and 4 is one undo step in KiCad (Ctrl+Z). Nothing is saved.
+Each of steps 3, 4 and 6 is one undo step in KiCad (Ctrl+Z). Nothing is saved.
 
 ### Teardrops, dimensions, barcodes, groups, layers
 

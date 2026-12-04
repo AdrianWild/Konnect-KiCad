@@ -198,6 +198,28 @@ Checks:
 - Power sequencing considered for multi-rail designs
 - Power flags present (avoids ERC false positives)
 
+### Differential-Pair Order
+
+```
+audit_diff_pair_order(board)
+```
+
+Lists pairs whose P and N lines swap sides between two parts, so the routed
+pair must cross itself. A leg that changes board side can cross at those vias;
+two series parts it names to swap fix both legs next to them. Best run after
+placement, before routing.
+
+### Cut-Off Pour Pieces
+
+A zone-to-zone unconnected item in DRC means a pour has been cut into pieces.
+`find_pour_fragments(board)` (`pcb_zones`) locates each piece and its pads.
+
+### Unrouted Pads
+
+For a pad DRC reports unconnected, `find_routing_blockers(board, reference,
+pad)` (`verification`) says whether a track fits and, if not, which route to
+move.
+
 ### Manufacturing Audit
 
 ```

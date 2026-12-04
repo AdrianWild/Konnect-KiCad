@@ -231,6 +231,39 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_check_clearance(args, ctx).await }
         ),
+        tool!(
+            "find_routing_blockers",
+            "Say why a pad cannot be routed to the rest of its net. Lays a grid around the pad \
+             on every copper layer, marks where a track centre cannot go (other nets' pads, \
+             tracks, vias and pours plus clearance, the board edge, rule areas) and where a \
+             through via fits, then searches outward from the pad and the copper already \
+             joined to it for unjoined copper of the same net. If it gets there it returns the \
+             path (length, vias, corners per layer); if not, the objects that bound the area it \
+             could reach, ranked by how much of that boundary each makes, and what leaves no \
+             room for a via. Other nets' pours give way (KiCad cuts them back on refill), \
+             so they are listed where a path cuts through them rather than treated as \
+             obstacles, unless pours_block. Track width, clearance and via size default to \
+             the net's netclass. Reads the live board. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb file open in KiCad" },
+                    "reference": { "type": "string", "description": "The part, e.g. 'U3'" },
+                    "pad": { "type": "string", "description": "Its pad number, e.g. '12'" },
+                    "track_width_mm": { "type": "number", "description": "Default: the net's netclass, else 0.2" },
+                    "clearance_mm": { "type": "number", "description": "Default: the net's netclass, else 0.2" },
+                    "via_size_mm": { "type": "number", "description": "Default: the netclass via diameter, else 0.6" },
+                    "allow_vias": { "type": "boolean", "default": true, "description": "Let the search change layer through a via" },
+                    "pours_block": { "type": "boolean", "default": false, "description": "Treat other nets' pours as obstacles. Off by default: a pour gives way to a new track on refill, and the reply lists the pours a path cuts through" },
+                    "edge_clearance_mm": { "type": "number", "default": 0.3 },
+                    "search_radius_mm": { "type": "number", "default": 8, "description": "Half the side of the square searched around the pad (at most 30)" },
+                    "grid_mm": { "type": "number", "default": 0.05, "description": "Grid step; finer is slower" }
+                },
+                "required": ["board", "reference", "pad"]
+            }),
+            |args, ctx| async move { super::routing_blockers::handle_find_routing_blockers(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
     ]
 }
 

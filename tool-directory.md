@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **25 toolsets** organized into 10 categories
-- **288 registered tools** + **7 always-visible meta-tools** = **295 total**
+- **291 registered tools** + **7 always-visible meta-tools** = **298 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -332,8 +332,8 @@ and Windows servers do not.
 | `assign_net_to_class` | Assign a net to an existing netclass via a `netclass_patterns` entry in the `.kicad_pro`; reassigning moves the entry. |
 | `route_differential_pair` | Route a differential pair (two parallel traces with a specified gap). |
 
-### `pcb_zones` · 6 tools
-**Purpose:** Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts); fan surface-mount pads out to their plane; add or remove teardrops (closed board). `add_zone` itself is in `pcb_board`.
+### `pcb_zones` · 7 tools
+**Purpose:** Zones on the live board: list, edit in place and delete copper pours and rule areas; add rule areas (keepouts); fan surface-mount pads out to their plane; find pour pieces cut off from their net; add or remove teardrops (closed board). `add_zone` itself is in `pcb_board`.
 **Source:** [`crates/konnect-core/src/tools/pcb_zones.rs`](crates/konnect-core/src/tools/pcb_zones.rs)
 
 | Tool | Description |
@@ -343,6 +343,7 @@ and Windows servers do not.
 | `edit_zone` | Change an existing zone in place by UUID: name, priority, outline and, for a copper pour, clearance and minimum width. A pour is refilled; the zone is read back and compared with the request. |
 | `delete_zone` | Delete one observed zone (copper pour or rule area) by UUID via KiCad IPC, proven before and after. |
 | `fanout_plane_pads` | Join every surface-mount pad of the named plane nets that is not yet connected: a short track and a through via at the nearest clear spot inside the board outline (cutouts respected), outward from the footprint first, clear of every other net's pads, tracks and vias, and on the plane's main filled copper as KiCad last filled it (refill first if stale; islands cut off from the plane do not count). Optional smaller fallback via and via-in-pad for crowded connectors. Pads with no room are listed with the reason. One undo step; `dry_run` lists the vias first. |
+| `find_pour_fragments` | Find pieces of a copper pour cut off from the rest of their net, which KiCad's DRC reports only as an unconnected zone at the zone's origin. Reads the fill as KiCad last computed it on the live board, groups each net's pour pieces, vias, pads and tracks by what touches what (thermal spokes included), and lists every group that is not part of the net's largest body of copper: layer, centre, bounding box, area and the pads it carries. `add_vias` adds one through via per group, inside the piece and on the net's main pour on another layer, clear of other nets, the board edge and via keepouts; one undo step, `dry_run` first. Zones with no fill are listed. |
 | `set_teardrops` | Add or remove teardrops on a closed board, built by KiCad itself: switches KiCad's teardrop settings on (or off) for the chosen pads and vias with KiCad's Python, then has kicad-cli refill the zones, which runs KiCad's teardrop generator and DRC, and writes the result back only if the board did not change meanwhile. KiCad keeps them current on every later refill. Refuses a board open in KiCad, whose API cannot set this. |
 
 
@@ -479,8 +480,8 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Verification
 
-### `verification` · 15 tools
-**Purpose:** DRC, markers in KiCad's DRC panel, design rules, custom DRC rules, DRC/ERC severities, layer constraints, clearance checks, KiCAD UI control. ERC lives in `sch_export` (`run_erc`), not here.
+### `verification` · 16 tools
+**Purpose:** DRC, markers in KiCad's DRC panel, design rules, custom DRC rules, DRC/ERC severities, layer constraints, clearance checks, why a pad cannot be routed, KiCAD UI control. ERC lives in `sch_export` (`run_erc`), not here.
 **Source:** [`crates/konnect-core/src/tools/verification.rs`](crates/konnect-core/src/tools/verification.rs)
 
 | Tool | Description |
@@ -500,6 +501,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `copy_routing_pattern` | Copy a routing pattern (traces and vias) from one region of the board to another. |
 | `set_layer_constraints` | Set per-layer design constraints (min trace width, clearance) as named rules in the sibling `.kicad_dru` custom-rules file. |
 | `check_clearance` | Measure footprint spacing from the live KiCad board when open, otherwise the saved file. `mode: "anchor"` (default) preserves placement-origin distance and its deprecated `distance_mm` alias. `mode: "courtyard"` measures transformed authored-courtyard bbox edge distance, reports overlap, and refuses absent/unreadable courtyards or opposite-side comparisons. Neither mode measures copper clearance; use `run_drc` for that. |
+| `find_routing_blockers` | Say why a pad cannot be routed to the rest of its net. Lays a grid round the pad on every copper layer (other nets' pads, tracks and vias plus clearance, the board edge, rule areas; where a through via fits) and searches outward from the pad and the copper already joined to it. If it reaches unjoined copper of the net it returns the path: length, vias and corners per layer, and the other nets' pours it cuts through (they give way on refill unless `pours_block`). If not, it tries moving each nearby route (a via with its tracks counts as one), then pairs, and names what opens a way. When this end is free but the other end is closed off, it names that end's pads. Track width, clearance and via size default to the net's netclass. Read-only. |
 
 ---
 
@@ -523,8 +525,8 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Design Review
 
-### `design_review` · 6 tools
-**Purpose:** AI-powered design audits: decoupling, connections, power rails, DFM, BOM health.
+### `design_review` · 7 tools
+**Purpose:** AI-powered design audits: decoupling, connections, power rails, DFM, BOM health, differential-pair order.
 **Source:** [`crates/konnect-core/src/tools/design_review.rs`](crates/konnect-core/src/tools/design_review.rs)
 
 | Tool | Description |
@@ -535,6 +537,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `audit_manufacturing` | DFM checks for the configured fab house: component spacing, silkscreen overlap, via-in-pad, acid traps, board-outline issues. |
 | `run_design_review` | Run all available audit checks across every reachable schematic sheet and produce a consolidated report with status, coverage, and diagnostics. Returns `INCOMPLETE` rather than approval when coverage is partial or failed. |
 | `check_bom_health` | Analyze the BOM for supply-chain risks: parts with no MPN, lifecycle warnings, low stock, unavailable from preferred distributors. Defaults to one file; `schematic_scope: hierarchy` covers every reachable sheet instance. |
+| `audit_diff_pair_order` | Find differential pairs whose P and N lines swap sides between two parts, so the routed pair must cross itself. Pairs come from net names (`+`/`-`, `P`/`N`, `DP`/`DM`) or `pairs`, and are followed through series parts (AC-coupling capacitors) onto unnamed nets. Each leg is judged by the side P is on as the pair leaves one part and enters the next: outward through the part's nearer courtyard edge, along a series part's axis, and at the pins facing the leg on flow-through parts. Says when swapping two series parts untwists both legs, and when a leg changes board side anyway. Reads the live board, else the saved file. Read-only. |
 
 ---
 

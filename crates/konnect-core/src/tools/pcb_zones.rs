@@ -200,6 +200,34 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(BoardAccess::LiveOnly),
         tool!(
+            "find_pour_fragments",
+            "Find pieces of a copper pour cut off from the rest of their net, which KiCad's DRC \
+             reports only as an unconnected zone at the zone's origin. Reads the fill as KiCad \
+             last computed it on the live board, groups every pour piece, via, pad and track of \
+             a net by what touches what, and lists each group that is not part of the net's \
+             largest body of copper: layer, position, bounding box, area, and the pads it \
+             carries. With add_vias, adds one through via per group, inside the piece and on \
+             the net's main pour on another layer, clear of other nets, the board edge and via \
+             keepouts, in one undo step (dry_run first). Refill zones first if the fill may be \
+             stale, and again after adding vias.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb file open in KiCad" },
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Only these nets (default: every net with a copper pour)" },
+                    "add_vias": { "type": "boolean", "default": false, "description": "Join each cut-off group to its net's main pour with one through via" },
+                    "dry_run": { "type": "boolean", "default": false, "description": "With add_vias: list the vias it would add without changing the board" },
+                    "via_size_mm": { "type": "number", "default": 0.6 },
+                    "via_drill_mm": { "type": "number", "default": 0.3 },
+                    "clearance_mm": { "type": "number", "default": 0.2, "description": "Copper clearance to other nets" },
+                    "edge_clearance_mm": { "type": "number", "default": 0.5, "description": "Copper clearance to the board edge" }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { super::pour_fragments::handle_find_pour_fragments(args, ctx).await }
+        )
+        .with_board_access(BoardAccess::LiveOnly),
+        tool!(
             "set_teardrops",
             "Add or remove teardrops on a closed board, built by KiCad itself: switches KiCad's \
              teardrop settings on (or off) for the chosen pads and vias with KiCad's own Python, \

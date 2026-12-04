@@ -6,10 +6,10 @@ PCBs in KiCad 10. This repository is an independent fork of
 AGPL-3.0 from upstream v0.13.0. It is not affiliated with or endorsed by the
 original authors.
 
-**288 tools across 25 on-demand toolsets.** That is 60 tools and four
+**291 tools across 25 on-demand toolsets.** That is 63 tools and four
 toolsets more than upstream v0.13.0.
 
-Current release: **2026.11.30** · [Changelog](CHANGELOG.md)
+Current release: **2026.12.3** · [Changelog](CHANGELOG.md)
 
 This README covers what the fork changes. For what Konnect is, how it works
 and how to set it up with an AI client, see the
@@ -19,7 +19,8 @@ apply to this fork unless a section below says otherwise.
 ## What this fork adds
 
 Release 2026.11.26 added 43 tools and many options to existing ones; the
-rows marked *2026.11.30* add 17 more from that release. Each file-based
+rows marked *2026.11.30* add 17 more from that release, and those marked
+*2026.12.3* add 3 more from that one. Each file-based
 feature is checked by KiCad's own re-save, render, netlist, DRC or ERC; each
 live-board feature was exercised against a running KiCad 10.0.7.
 
@@ -37,6 +38,7 @@ live-board feature was exercised against a running KiCad 10.0.7.
 | Autorouting (*2026.11.30*) | `export_board_dsn` for any board (more layers, parts on the back, curved outlines, planes; KiCad's exporter, or Konnect's own for KiCad 11), `import_specctra_session` (any Freerouting session onto the open board in one undo step, footprints never moved), `fanout_plane_pads` (vias from surface-mount pads to their plane, which Freerouting does not do) |
 | PCB (*2026.11.30*) | teardrops built by KiCad's own generator; dimensions, barcodes and groups; adding copper layers to an open board |
 | Schematic (*2026.11.30*) | DXF and PostScript plots; embedded images |
+| Design checks (*2026.12.3*) | `find_pour_fragments` (pour pieces cut off from their net, located, and joined with one via each), `audit_diff_pair_order` (differential pairs that must cross themselves, and the series parts to swap), `find_routing_blockers` (why a pad cannot be routed: the route to move, or a path if there is room) |
 | Several KiCads and AI sessions (*2026.11.30*) | Konnect finds the KiCad that has the board open, and live calls to one KiCad take turns across sessions |
 
 Also in this release:

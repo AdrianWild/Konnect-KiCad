@@ -155,6 +155,31 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_check_bom_health(args, ctx).await }
         ),
+        tool!(
+            "audit_diff_pair_order",
+            "Find differential pairs whose P and N lines swap sides between two parts, so the \
+             routed pair has to cross itself (vias on one line). Pairs are found by net name \
+             (+/-, P/N, DP/DM) and followed through series parts such as AC-coupling \
+             capacitors; each leg between two parts is checked for the side P is on at each \
+             end. Where two series parts sit in the opposite order to the pins either side, it \
+             says to swap them, which untwists both legs. Reads the live board when KiCad has \
+             it open, else the saved file. Read-only; run it after placement, before routing.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to .kicad_pcb file" },
+                    "pairs": {
+                        "type": "array",
+                        "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
+                        "description": "Pairs to check as [P net, N net], instead of finding them by name"
+                    },
+                    "board_source": crate::tools::board_source::board_source_schema()
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { super::diff_pair_order::handle_audit_diff_pair_order(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
     ]
 }
 

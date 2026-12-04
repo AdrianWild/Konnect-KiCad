@@ -1558,7 +1558,7 @@ fn apply_plan(
     })
 }
 
-fn created_ids_of(items: &[prost_types::Any]) -> Result<Vec<String>> {
+pub(crate) fn created_ids_of(items: &[prost_types::Any]) -> Result<Vec<String>> {
     use konnect_ipc::gen::kiapi::board::types::{Arc, Track, Via};
     use prost::Message;
     items
@@ -1586,9 +1586,9 @@ fn created_ids_of(items: &[prost_types::Any]) -> Result<Vec<String>> {
 
 // ─── fanout_plane_pads ──────────────────────────────────────────────────────
 
-type Point = (f64, f64);
+pub(crate) type Point = (f64, f64);
 
-fn distance_to_segment(p: Point, a: Point, b: Point) -> f64 {
+pub(crate) fn distance_to_segment(p: Point, a: Point, b: Point) -> f64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let length_sq = dx * dx + dy * dy;
     let t = if length_sq <= f64::EPSILON {
@@ -1607,7 +1607,7 @@ fn segments_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
     (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0)
 }
 
-fn segment_to_segment(a: Point, b: Point, c: Point, d: Point) -> f64 {
+pub(crate) fn segment_to_segment(a: Point, b: Point, c: Point, d: Point) -> f64 {
     if segments_cross(a, b, c, d) {
         return 0.0;
     }
@@ -1620,20 +1620,20 @@ fn segment_to_segment(a: Point, b: Point, c: Point, d: Point) -> f64 {
 /// A pad's copper as a rotated rectangle (a round pad is its own square; the
 /// corners make that conservative).
 #[derive(Debug, Clone)]
-struct PadCopper {
-    reference: String,
-    number: String,
-    net: String,
-    centre: Point,
-    half: (f64, f64),
+pub(crate) struct PadCopper {
+    pub(crate) reference: String,
+    pub(crate) number: String,
+    pub(crate) net: String,
+    pub(crate) centre: Point,
+    pub(crate) half: (f64, f64),
     rotation_deg: f64,
     /// Copper layers the pad is on; a through-hole pad is on all of them.
     layers: Vec<String>,
-    smd: bool,
+    pub(crate) smd: bool,
 }
 
 impl PadCopper {
-    fn from_ipc(reference: &str, pad: &IpcPad) -> Self {
+    pub(crate) fn from_ipc(reference: &str, pad: &IpcPad) -> Self {
         let size = pad
             .size
             .as_ref()
@@ -1656,12 +1656,12 @@ impl PadCopper {
         }
     }
 
-    fn on_layer(&self, layer: &str) -> bool {
+    pub(crate) fn on_layer(&self, layer: &str) -> bool {
         !self.smd || self.layers.iter().any(|on| on == layer)
     }
 
     /// Distance from a point to the pad's copper; zero inside.
-    fn distance(&self, p: Point) -> f64 {
+    pub(crate) fn distance(&self, p: Point) -> f64 {
         let (sin, cos) = self.rotation_deg.to_radians().sin_cos();
         let (dx, dy) = (p.0 - self.centre.0, p.1 - self.centre.1);
         // KiCad's Y points down and its angles turn counter-clockwise on screen.
@@ -1812,7 +1812,7 @@ pub(crate) fn flatten_arc(a: Point, m: Point, b: Point) -> Vec<Point> {
 
 /// Even-odd containment against a set of edges: inside the outline and
 /// outside any cutout.
-fn inside(p: Point, edges: &[(Point, Point)]) -> bool {
+pub(crate) fn inside(p: Point, edges: &[(Point, Point)]) -> bool {
     let mut crossings = 0;
     for &(a, b) in edges {
         if (a.1 > p.1) != (b.1 > p.1) {
@@ -1825,7 +1825,7 @@ fn inside(p: Point, edges: &[(Point, Point)]) -> bool {
     crossings % 2 == 1
 }
 
-fn ring_area(points: &[konnect_ipc::IpcVector2]) -> f64 {
+pub(crate) fn ring_area(points: &[konnect_ipc::IpcVector2]) -> f64 {
     (0..points.len())
         .map(|i| {
             let (a, b) = (&points[i], &points[(i + 1) % points.len()]);
@@ -1836,7 +1836,7 @@ fn ring_area(points: &[konnect_ipc::IpcVector2]) -> f64 {
         / 2.0
 }
 
-fn polygon_edges(points: &[konnect_ipc::IpcVector2]) -> Vec<(Point, Point)> {
+pub(crate) fn polygon_edges(points: &[konnect_ipc::IpcVector2]) -> Vec<(Point, Point)> {
     (0..points.len())
         .map(|i| {
             let (a, b) = (&points[i], &points[(i + 1) % points.len()]);
