@@ -816,6 +816,36 @@ pub fn board_polygon(
     )
 }
 
+/// Build one filled board polygon with holes cut out of it, such as a letter
+/// with a counter.
+pub fn board_polygon_with_holes(
+    layer: &str,
+    outline: &[(f64, f64)],
+    holes: &[Vec<(f64, f64)>],
+) -> kiapi::board::types::BoardGraphicShape {
+    let line = |points: &[(f64, f64)]| kiapi::common::types::PolyLine {
+        nodes: points
+            .iter()
+            .map(|&(x, y)| kiapi::common::types::PolyLineNode {
+                geometry: Some(kiapi::common::types::poly_line_node::Geometry::Point(vec2(
+                    x, y,
+                ))),
+            })
+            .collect(),
+        closed: true,
+    };
+    board_shape(
+        layer,
+        attrs(0.0, true),
+        kiapi::common::types::graphic_shape::Geometry::Polygon(kiapi::common::types::PolySet {
+            polygons: vec![kiapi::common::types::PolygonWithHoles {
+                outline: Some(line(outline)),
+                holes: holes.iter().map(|hole| line(hole)).collect(),
+            }],
+        }),
+    )
+}
+
 /// Build a BoardText. `size_mm` sets both width and height of the glyphs.
 #[allow(clippy::too_many_arguments)]
 pub fn board_text(

@@ -730,13 +730,28 @@ fn format_outline(primitives: &[OutlinePrimitive], layer: &str, width: f64) -> S
         .join("")
 }
 
-fn format_gr_text(text: &str, x: f64, y: f64, rot: f64, layer: &str, size: f64) -> String {
+fn format_gr_text(
+    text: &str,
+    x: f64,
+    y: f64,
+    rot: f64,
+    layer: &str,
+    size: f64,
+    mirror: bool,
+) -> String {
     let uuid = new_uuid();
     let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let justify = if mirror { " (justify mirror)" } else { "" };
     format!(
         "\n  (gr_text \"{escaped}\"\n    (at {x} {y} {rot})\n    (layer \"{layer}\")\n    \
-         (effects (font (size {size} {size}) (thickness 0.15)))\n    (uuid \"{uuid}\")\n  )"
+         (effects (font (size {size} {size}) (thickness 0.15)){justify})\n    (uuid \"{uuid}\")\n  )"
     )
+}
+
+/// Whether text on `layer` should read correctly from the back of the board:
+/// KiCad mirrors text placed on a back layer, and so does this unless told.
+fn mirror_for(layer: &str, requested: Option<bool>) -> bool {
+    requested.unwrap_or_else(|| layer.starts_with("B."))
 }
 
 /// Every unplated mounting-hole footprint KiCad 10 ships in `MountingHole.pretty`
@@ -1315,7 +1330,9 @@ pub fn tools() -> Vec<ToolDef> {
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
             "add_board_text",
-            "Add a silkscreen or fabrication text string to the board.",
+            "Add a silkscreen or fabrication text string to the board. Text on a back \
+             layer (B.*) is mirrored so it reads from the back, as KiCad does; set mirror \
+             to override.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1325,7 +1342,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "y":         { "type": "number" },
                     "layer":     { "type": "string", "description": "Layer name", "default": "F.SilkS" },
                     "size":      { "type": "number", "description": "Font size in mm", "default": 1.0 },
-                    "rotation":  { "type": "number", "description": "Rotation in degrees", "default": 0 }
+                    "rotation":  { "type": "number", "description": "Rotation in degrees", "default": 0 },
+                    "mirror":    { "type": "boolean", "description": "Mirror the text so it reads from the back of the board. Default: mirrored on back layers (B.*), as KiCad does" }
                 },
                 "required": ["board", "text", "x", "y"]
             }),
@@ -2862,11 +2880,16 @@ async fn handle_add_board_text(
     let layer = args["layer"].as_str().unwrap_or("F.SilkS").to_string();
     let size = args["size"].as_f64().unwrap_or(1.0);
     let rotation = args["rotation"].as_f64().unwrap_or(0.0);
+    let mirror = match args.get("mirror") {
+        None | Some(serde_json::Value::Null) => mirror_for(&layer, None),
+        Some(serde_json::Value::Bool(mirror)) => *mirror,
+        Some(_) => return Ok(crate::tools::invalid_arg("mirror", "must be true or false")),
+    };
 
     let text_ipc = text.clone();
     let layer_ipc = layer.clone();
     let fallback_reason = match attempt_ipc_write(ctx, &board_path, "board text", move |c| {
-        let bt = builders::board_text(&layer_ipc, &text_ipc, x, y, size, rotation, false);
+        let bt = builders::board_text(&layer_ipc, &text_ipc, x, y, size, rotation, mirror);
         let any = builders::pack_any(&bt, "kiapi.board.types.BoardText");
         c.create_items(vec![any]).map(|_| ())
     })
@@ -2874,7 +2897,7 @@ async fn handle_add_board_text(
     {
         BoardWrite::Ipc(()) => {
             return Ok(CallToolResult::json(&json!({
-                "text": text, "x": x, "y": y, "layer": layer, "size": size,
+                "text": text, "x": x, "y": y, "layer": layer, "size": size, "mirror": mirror,
                 "source": "ipc"
             })))
         }
@@ -2882,14 +2905,14 @@ async fn handle_add_board_text(
         BoardWrite::File(reason) => reason,
     };
 
-    let gr_text = format_gr_text(&text, x, y, rotation, &layer, size);
+    let gr_text = format_gr_text(&text, x, y, rotation, &layer, size, mirror);
     let content = std::fs::read_to_string(&board_path)?;
     let close_pos = content.rfind(')').unwrap_or(content.len());
     let new_content = apply_edits(content, vec![SexpEdit::insert(close_pos, gr_text)]);
     write_atomic(&board_path, &new_content)?;
 
     Ok(CallToolResult::json(&json!({
-        "text": text, "x": x, "y": y, "layer": layer, "size": size,
+        "text": text, "x": x, "y": y, "layer": layer, "size": size, "mirror": mirror,
         "source": "file",
         "fallback_reason": fallback_reason.evidence(),
         "warning": fallback_reason.warning()
@@ -3368,13 +3391,25 @@ async fn handle_import_svg_logo(
 
     let placed =
         crate::tools::svg_import::scale_and_place(&logo.polygons, logo.width, width_mm, x, y);
+    // Outlines inside other outlines are holes (SVG even-odd fill), so a
+    // letter keeps its counter.
+    let shapes = crate::tools::svg_import::nest_holes(&placed);
+    let hole_count = shapes.iter().map(|shape| shape.holes.len()).sum::<usize>();
 
     let layer_ipc = layer.clone();
-    let placed_ipc = placed.clone();
+    let shapes_ipc = shapes.clone();
+    // One graphic per filled shape: KiCad keeps only the first polygon of a
+    // graphic that carries several.
     let ipc_attempt = attempt_ipc_write(ctx, &board_path, "SVG logo", move |c| {
-        let shape = builders::board_polygon(&layer_ipc, 0.0, true, &placed_ipc);
-        let any = builders::pack_any(&shape, "kiapi.board.types.BoardGraphicShape");
-        c.create_items(vec![any]).map(|_| ())
+        let items = shapes_ipc
+            .iter()
+            .map(|shape| {
+                let graphic =
+                    builders::board_polygon_with_holes(&layer_ipc, &shape.outline, &shape.holes);
+                builders::pack_any(&graphic, "kiapi.board.types.BoardGraphicShape")
+            })
+            .collect::<Vec<_>>();
+        c.create_items(items).map(|_| ())
     })
     .await?;
     if let BoardWrite::Refused(err) = ipc_attempt {
@@ -3383,15 +3418,22 @@ async fn handle_import_svg_logo(
     if matches!(ipc_attempt, BoardWrite::Ipc(())) {
         return Ok(CallToolResult::json(&json!({
             "polygon_count": placed.len(),
+            "shape_count": shapes.len(),
+            "hole_count": hole_count,
             "layer": layer,
             "width_mm": width_mm,
             "source": "ipc"
         })));
     }
 
+    // A board file's polygon has no holes: each hole is joined to its outline
+    // by a zero-width cut instead.
     let mut sexp = String::new();
-    for polygon in &placed {
-        sexp.push_str(&format_gr_poly(polygon, &layer));
+    for shape in &shapes {
+        sexp.push_str(&format_gr_poly(
+            &crate::tools::svg_import::bridge_holes(shape),
+            &layer,
+        ));
     }
     let content = std::fs::read_to_string(&board_path)?;
     let close_pos = content.rfind(')').unwrap_or(content.len());
@@ -3400,6 +3442,8 @@ async fn handle_import_svg_logo(
 
     Ok(CallToolResult::json(&json!({
         "polygon_count": placed.len(),
+        "shape_count": shapes.len(),
+        "hole_count": hole_count,
         "layer": layer,
         "width_mm": width_mm,
         "source": "file",
@@ -4655,6 +4699,19 @@ mod svg_logo_tests {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
             <path d="M0 0 L100 0 L100 100 L0 100 Z" fill="black"/>
         </svg>"##
+    }
+
+    #[test]
+    fn back_layer_text_is_mirrored_unless_told_otherwise() {
+        assert!(mirror_for("B.SilkS", None));
+        assert!(!mirror_for("F.SilkS", None));
+        assert!(!mirror_for("B.SilkS", Some(false)));
+        assert!(mirror_for("F.Fab", Some(true)));
+        let mirrored = format_gr_text("REV A", 1.0, 2.0, 0.0, "B.SilkS", 1.0, true);
+        assert!(mirrored.contains("(justify mirror)"), "{mirrored}");
+        parse_sexp(&format!("(kicad_pcb{mirrored})")).expect("valid S-expression");
+        let plain = format_gr_text("REV A", 1.0, 2.0, 0.0, "F.SilkS", 1.0, false);
+        assert!(!plain.contains("justify"), "{plain}");
     }
 
     #[test]

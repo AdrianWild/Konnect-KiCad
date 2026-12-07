@@ -242,6 +242,9 @@ sheet of a hierarchical design that should show it.
 notes. `add_directive_label` puts the net of a wire into a net class, which is
 how a schematic says "this net is HV" or "this pair is USB" to the board's
 rules. `rename_schematic_net` renames every label of a net on one sheet.
+`list_schematic_texts` finds notes and text boxes by UUID, and
+`edit_schematic_text` or `delete_schematic_text` corrects or removes one.
+Write a line break as a real line break, not the two characters `\n`.
 
 ### run_spice_simulation
 

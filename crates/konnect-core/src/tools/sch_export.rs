@@ -246,7 +246,9 @@ pub fn tools() -> Vec<ToolDef> {
                     "schematic": { "type": "string", "description": "Saved root .kicad_sch path" },
                     "board": { "type": "string", "description": "Matching .kicad_pcb path currently open in KiCad" },
                     "dry_run": { "type": "boolean", "description": "Plan without changing the board", "default": true },
-                    "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" }
+                    "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" },
+                    "replace_changed_footprints": { "type": "boolean", "description": "Replace a placed footprint whose schematic footprint changed, in place, instead of refusing with footprint_id_changed. It keeps its position, rotation, side, lock state and field placement; the reply lists each under replaced_footprints with the old and new footprint. Pass the same value to the dry run and the apply.", "default": false },
+                    "allow_routed_pad_net_change": { "type": "boolean", "description": "Move a pad to its new net even when routed copper uses the old or new net, instead of refusing with routed_pad_net_change. Copper is never deleted: routed_pad_net_changes lists, per pad, the tracks, arcs and vias of the old net still touching it. Pass the same value to the dry run and the apply.", "default": false }
                 },
                 "required": ["schematic", "board"]
             }),

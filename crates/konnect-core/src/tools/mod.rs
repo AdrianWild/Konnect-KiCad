@@ -1,8 +1,10 @@
 //! Tool trait definitions, ToolContext, and all toolset modules.
 
 pub(crate) mod autoroute;
+pub(crate) mod autoroute_board;
 #[cfg(test)]
 mod board_extents_tests;
+pub(crate) mod board_link;
 mod board_session;
 mod board_source;
 #[cfg(test)]
@@ -16,6 +18,7 @@ pub mod design_review;
 pub(crate) mod diff_pair_order;
 pub(crate) mod drc;
 pub(crate) mod drc_rules;
+pub(crate) mod edit_routing;
 pub mod editor_navigation;
 mod footprint_graphics;
 mod footprint_metadata;
@@ -23,12 +26,14 @@ mod footprint_models;
 pub mod integration;
 mod jlcpcb_midpoints;
 mod lcsc_packages;
+pub(crate) mod length_tuning;
 pub mod library;
 pub mod library_edit;
 mod library_footprint;
 pub mod library_symbol_edit;
 pub(crate) mod live_board;
 pub mod manufacturing;
+pub(crate) mod native_router;
 pub(crate) mod navigation_target;
 pub mod pcb_annotation;
 pub mod pcb_board;
@@ -45,6 +50,7 @@ pub(crate) mod pour_fragments;
 pub mod project;
 #[cfg(test)]
 mod project_file_writer_tests;
+pub(crate) mod return_paths;
 pub(crate) mod routing_blockers;
 pub mod sch_analysis;
 pub(crate) mod sch_annotate;

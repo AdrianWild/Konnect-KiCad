@@ -15,7 +15,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "2026.12.3"
+version = "2026.12.6"
 edition = "2021"
 authors = ["Konnect contributors"]
 license = "AGPL-3.0-only"

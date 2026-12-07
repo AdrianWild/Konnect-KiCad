@@ -163,7 +163,9 @@ pub fn tools() -> Vec<ToolDef> {
              capacitors; each leg between two parts is checked for the side P is on at each \
              end. Where two series parts sit in the opposite order to the pins either side, it \
              says to swap them, which untwists both legs. Reads the live board when KiCad has \
-             it open, else the saved file. Read-only; run it after placement, before routing.",
+             it open, else the saved file. On a routed board it also measures each line's \
+             length pad to pad through the routing and the P/N skew (max_skew_mm flags pairs \
+             over it). Read-only; run it after placement, and again after routing for skew.",
             json!({
                 "type": "object",
                 "properties": {
@@ -172,6 +174,10 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "array",
                         "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
                         "description": "Pairs to check as [P net, N net], instead of finding them by name"
+                    },
+                    "max_skew_mm": {
+                        "type": "number", "minimum": 0,
+                        "description": "Once routed, flag pairs whose P and N lengths (pad to pad through the routing) differ by more than this"
                     },
                     "board_source": crate::tools::board_source::board_source_schema()
                 },

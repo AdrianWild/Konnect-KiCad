@@ -100,9 +100,14 @@ Follow this sequence for a clean PCB workflow:
    schematic editor, and the target board must be open in KiCad. A conflict is
    non-mutating; resolve it and rerun the dry run. A diagnostic about a library
    footprint names that footprint and every part that needs it: when the footprint
-   cannot be placed (custom-shape pads are not supported), assign those parts a
-   footprint without them; when the schematic connects a pad the footprint does not
-   have, fix the symbol or the footprint choice. A successful apply is one KiCad
+   cannot be placed (custom-shape pads now place; a few cases are still refused
+   with the reason, such as convex-hull pad clearance), assign those parts another
+   footprint; when the schematic connects a pad the footprint does not have, fix
+   the symbol or the footprint choice. When a part's footprint changed in the
+   schematic, pass `replace_changed_footprints: true` to swap it in place (position,
+   rotation, side and lock kept) instead of deleting and re-placing it; when a
+   routed pad moves to another net, `allow_routed_pad_net_change: true` applies it
+   and lists the old-net copper still touching the pad, for you to reroute. A successful apply is one KiCad
    undo entry, so Ctrl-Z reverses the whole update.
 3. **Refresh changed libraries** — when a linked footprint library changed, use
    `update_footprints_from_library`, the MCP equivalent of KiCad **Tools → Update
@@ -325,8 +330,16 @@ route_differential_pair(board, net_pos, net_neg, x1, y1, x2, y2, gap?, layer?, w
 
 ### Autorouting a whole board
 
-For a board with many connections, route with Freerouting instead of track by
-track. This works for any board; `export_specctra_dsn` / `apply_specctra_ses`
+For a board with many connections, autoroute instead of track by track.
+Quickest first try: `route_board_native` (experimental) on the saved board,
+writing to a separate `output` file to inspect; or `autoroute_board` (needs
+KiCadRoutingTools installed), which fans out fine-pitch parts, tries several
+net orderings and adds the best result to the open board in one undo step.
+Pass `layers` to keep signals off plane layers. `route_board_native` routes differential pairs coupled
+and length-matched by default (`pairs`, `max_skew_mm`); check its `pairs`
+report for legs that fell back to single nets, then run
+`audit_diff_pair_order` on the output for the remaining skew. Freerouting, below, works for
+any board; `export_specctra_dsn` / `apply_specctra_ses`
 are a stricter pair limited to two-layer, front-only boards with straight
 outlines and no zones.
 

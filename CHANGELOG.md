@@ -4,6 +4,118 @@ Releases are versioned by date, `YYYY.M.D`
 (see [Versioning](docs/TESTING_AND_RELEASE.md#versioning)). Argument-level
 compatibility notes are in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
+## 2026.12.6
+
+Fixes and new tools for gaps met while designing a 4-board project, and
+faster, cleaner autorouting. The tool count grows from 291 to 301, and the
+toolsets from 25 to 26.
+
+### Added
+
+- New toolset `pcb_routing_edit`:
+  - `edit_routing`: a batch of routing edits (delete by UUID or area, add
+    tracks and through or blind/buried vias, move vias) checked against the
+    board as it will be (other nets' copper, board edge, rule areas) and
+    applied as one undo step; refuses with coordinates unless `force`.
+  - `find_via_sites`: legal via spots near a point, optionally on a net's main
+    pour.
+  - `tune_pair_length`: 45-degree length bumps on one track to reach a target
+    length or match a pair partner, clear of other copper, one undo step.
+- `audit_return_paths` (`verification`): fast nets over plane gaps, splits and
+  fill edges, reference changes at vias, and tracks through another net's
+  plane on an inner layer.
+- `check_board_link` (`design_review`): two connectors on two boards compared
+  pin by pin, direct, through a flat cable, by a pin map, or stacked (pins
+  paired by position); power-to-ground and wrong-voltage pairs are errors.
+- `audit_diff_pair_order` measures routed P and N lengths pad to pad through
+  the routing and reports skew per leg and pair, with `max_skew_mm`.
+- `update_pcb_from_schematic`: footprints with custom-shape pads now place;
+  `replace_changed_footprints` swaps a changed footprint in place, keeping its
+  position, rotation, side and lock; `allow_routed_pad_net_change` applies a
+  routed pad's new net and lists the old-net copper still touching it.
+- `export_board_dsn`: `planes` and `keepouts` (drop them so Freerouting can
+  place vias there), `protect_nets`, `free_existing` and `layer_rules`.
+- `import_specctra_session`: wires may end on existing same-net tracks and
+  vias in add mode; `nets` and `exclude_nets` import part of a session.
+- `autoroute_board` (`integration`): one-call autorouting with
+  KiCadRoutingTools: escape fan-out of fine-pitch parts, several net orderings
+  in parallel scored by KiCad's DRC, the best result added as one undo step.
+- `route_board_native` (`integration`, experimental): Konnect's own grid
+  router with negotiated-congestion repair, writing to a separate file.
+  Differential pairs are routed coupled first (side-by-side via pairs,
+  crossovers for twisted legs) and length-matched per pair and per channel
+  (`pairs`, `pair_gap_mm`, `max_skew_mm`); `escape: "flow"` assigns the
+  escapes of all pins of a fine-pitch part at once by min-cost flow.
+- `audit_diff_pair_order` adds `channels`: pairs joined through series parts
+  (AC-coupling capacitors) are judged by end-to-end skew, polarity followed.
+- `route_specctra_dsn`: `stop_after_stale_passes` (default 7) and
+  `min_improvement` stop Freerouting once it stops improving.
+
+### Fixed (routing)
+
+- `route_specctra_dsn` sent `max_passes` and the job timeout under setting
+  names Freerouting 2.5 ignores, so its own config applied (often 2 passes).
+
+### Measured (routing, snowCrash main board, 218 signal connections)
+
+| Approach | Time | Left open | New DRC errors |
+|---|---|---|---|
+| Freerouting 2.5 | 82 s | 6 | 187 (tracks necked to 0.09 mm) |
+| KiCadRoutingTools | 30 s | 10 | 5 |
+| KiCadRoutingTools, escape-first | 28 s | 3 | 3 |
+| `autoroute_board` (3 orderings) | 43 s | 2 | 0 |
+| `route_board_native` (4 orderings) | 7 s | 0 | 0 |
+
+Differential pairs in `route_board_native` (same board, 25 pair legs):
+
+| Run | Time | Left open | Vias | Pair length run coupled | Worst skew, pairs routed coupled |
+|---|---|---|---|---|---|
+| Single nets | 7.5 s | 0 | 156 | 13 % | 7.9 mm (any pair) |
+| Pairs (default) | 7.7 s | 0 | 147 | 54 % | 0.51 mm |
+| Pairs, `max_skew_mm` 0.1 | 9.2 s | 0 | 147 | 50 % | 0.03 mm (7 of 8), 0.51 mm (no room) |
+| Single nets, `escape: "flow"` | 4.9 s | 1 | 151 | 17 % | 6.9 mm (any pair) |
+
+17 of 25 legs are routed by the pair stage (11 coupled, 6 short legs as two
+direct tracks); 8 around the hub, USB-C and SATA bridge fall back to single
+nets, and the worst channel skew (3 mm) comes from those. Flow escape gives
+the best first pass and the fastest run, but not a better final result on
+this board, so it is not the default.
+
+- `list_schematic_texts`, `edit_schematic_text` and `delete_schematic_text`
+  (`sch_drawing`): free text and text boxes on a sheet, by UUID. No tool could
+  remove or correct a schematic note before.
+
+### Changed
+
+- `add_board_text` mirrors text on back layers, as KiCad does; `mirror`
+  overrides. Bottom-side labels no longer have to be drawn as line art.
+- `get_board_2d_view` renders the board KiCad holds open, unsaved edits
+  included (`board_source: saved` for the file), so there is no need to save
+  first.
+- The KiCad plugin's settings dialog saves to Konnect's user folder
+  (`~/Library/Application Support/konnect/settings.json` on macOS), which the
+  server reads first. Reinstalling the plugin through KiCad's Plugin and
+  Content Manager wiped the old plugin-folder file; an existing one is still
+  read until the dialog saves.
+
+### Fixed
+
+- `import_svg_logo` on a live board kept only the first polygon: each filled
+  shape is now its own graphic. Holes (the counter of an O, the middle of an
+  A) were filled solid on both paths; outlines inside other outlines are now
+  holes, with a zero-width cut in a board file.
+
+### Verified
+
+- On a scratch board in a separate KiCad 10.0.7: a logo with a holed square
+  and a solid one came through as two graphics with the hole kept (also after
+  KiCad saved it); back-side text saved with `(justify mirror)` and read
+  correctly in a bottom render; a render taken before saving showed the
+  unsaved logo and text, and left no files behind.
+- Several KiCads: with the setting pinned to `api.sock` and eight stale
+  sockets in `/tmp/kicad`, a board open in a second KiCad was found on the
+  first call (0.02 s). No change was needed.
+
 ## 2026.12.3
 
 Three analysis tools from routing a dense 4-layer board. The tool count grows

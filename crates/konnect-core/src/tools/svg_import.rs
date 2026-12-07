@@ -151,6 +151,117 @@ pub fn scale_and_place(
         .collect()
 }
 
+/// A filled shape: its outer outline and the holes cut out of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeWithHoles {
+    pub outline: Vec<(f64, f64)>,
+    pub holes: Vec<Vec<(f64, f64)>>,
+}
+
+/// Whether `point` lies inside the closed outline (even-odd rule).
+fn point_inside(point: (f64, f64), outline: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    for index in 0..outline.len() {
+        let start = outline[index];
+        let end = outline[(index + 1) % outline.len()];
+        if (start.1 > point.1) != (end.1 > point.1) {
+            let crossing_x = start.0 + (point.1 - start.1) * (end.0 - start.0) / (end.1 - start.1);
+            if crossing_x > point.0 {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn outline_area(outline: &[(f64, f64)]) -> f64 {
+    (0..outline.len())
+        .map(|index| {
+            let (start, end) = (outline[index], outline[(index + 1) % outline.len()]);
+            start.0 * end.1 - end.0 * start.1
+        })
+        .sum::<f64>()
+        .abs()
+        / 2.0
+}
+
+/// Sort flattened outlines into filled shapes and their holes, the way SVG's
+/// even-odd fill does: an outline inside an even number of others is filled,
+/// one inside an odd number is a hole in the smallest outline around it. So
+/// the counter of an "O" becomes a hole, and a dot inside that counter is
+/// filled again.
+pub fn nest_holes(outlines: &[Vec<(f64, f64)>]) -> Vec<ShapeWithHoles> {
+    let usable = outlines
+        .iter()
+        .filter(|outline| outline.len() >= 3)
+        .collect::<Vec<_>>();
+    // For each outline, the others that contain it (tested at its first vertex;
+    // the outlines of one drawing do not cross each other).
+    let containers = usable
+        .iter()
+        .enumerate()
+        .map(|(index, outline)| {
+            (0..usable.len())
+                .filter(|&other| other != index && point_inside(outline[0], usable[other]))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut shapes: Vec<ShapeWithHoles> = Vec::new();
+    let mut shape_of_outline = vec![None; usable.len()];
+    for (index, outline) in usable.iter().enumerate() {
+        if containers[index].len() % 2 == 0 {
+            shape_of_outline[index] = Some(shapes.len());
+            shapes.push(ShapeWithHoles {
+                outline: outline.to_vec(),
+                holes: Vec::new(),
+            });
+        }
+    }
+    for (index, outline) in usable.iter().enumerate() {
+        if containers[index].len() % 2 == 1 {
+            // The hole belongs to the smallest filled outline around it.
+            let parent = containers[index]
+                .iter()
+                .filter(|&&other| shape_of_outline[other].is_some())
+                .min_by(|&&a, &&b| outline_area(usable[a]).total_cmp(&outline_area(usable[b])));
+            if let Some(&parent) = parent {
+                let shape = shape_of_outline[parent].expect("parent is a filled outline");
+                shapes[shape].holes.push(outline.to_vec());
+            }
+        }
+    }
+    shapes
+}
+
+/// One outline that draws the shape with its holes, for a format with no
+/// holes (a `gr_poly` in a board file): each hole is joined to the outline by
+/// a zero-width cut from its nearest outline vertex, and traced the other way
+/// round so the fill leaves it empty.
+pub fn bridge_holes(shape: &ShapeWithHoles) -> Vec<(f64, f64)> {
+    let mut outline = shape.outline.clone();
+    for hole in &shape.holes {
+        // The closest pair of an outline vertex and a hole vertex.
+        let mut best = (0, 0, f64::INFINITY);
+        for (outline_index, outline_point) in outline.iter().enumerate() {
+            for (hole_index, hole_point) in hole.iter().enumerate() {
+                let distance =
+                    (outline_point.0 - hole_point.0).hypot(outline_point.1 - hole_point.1);
+                if distance < best.2 {
+                    best = (outline_index, hole_index, distance);
+                }
+            }
+        }
+        let (outline_index, hole_index, _) = best;
+        // Walk to the hole, round it, and back along the same cut.
+        let mut joined = outline[..=outline_index].to_vec();
+        joined.extend(hole[hole_index..].iter().copied());
+        joined.extend(hole[..=hole_index].iter().copied());
+        joined.extend(outline[outline_index..].iter().copied());
+        outline = joined;
+    }
+    outline
+}
+
 /// A parsed SVG, reduced to its native size and flattened fillable outlines.
 pub struct SvgLogo {
     pub width: f64,
@@ -214,6 +325,39 @@ fn adapt_segment(seg: usvg::tiny_skia_path::PathSegment) -> SvgSegment {
 
 #[cfg(test)]
 mod tests {
+
+    fn square(x: f64, y: f64, size: f64) -> Vec<(f64, f64)> {
+        vec![(x, y), (x + size, y), (x + size, y + size), (x, y + size)]
+    }
+
+    #[test]
+    fn a_counter_becomes_a_hole_and_a_dot_inside_it_is_filled_again() {
+        let outer = square(0.0, 0.0, 10.0);
+        let counter = square(2.0, 2.0, 6.0);
+        let dot = square(4.0, 4.0, 2.0);
+        let apart = square(20.0, 0.0, 3.0);
+        let shapes = nest_holes(&[outer.clone(), counter.clone(), dot.clone(), apart.clone()]);
+        assert_eq!(shapes.len(), 3);
+        assert_eq!(shapes[0].outline, outer);
+        assert_eq!(shapes[0].holes, vec![counter]);
+        assert_eq!(shapes[1].outline, dot);
+        assert!(shapes[1].holes.is_empty());
+        assert_eq!(shapes[2].outline, apart);
+    }
+
+    #[test]
+    fn a_bridged_outline_leaves_the_hole_unfilled() {
+        let shape = ShapeWithHoles {
+            outline: square(0.0, 0.0, 10.0),
+            holes: vec![square(3.0, 3.0, 4.0)],
+        };
+        let joined = bridge_holes(&shape);
+        assert_eq!(joined.len(), 4 + 4 + 2);
+        // Even-odd fill of the joined outline: solid ring, empty middle.
+        assert!(point_inside((1.0, 5.0), &joined));
+        assert!(!point_inside((5.0, 5.0), &joined));
+        assert!(!point_inside((15.0, 5.0), &joined));
+    }
     use super::*;
 
     #[test]

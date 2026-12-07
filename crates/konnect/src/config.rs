@@ -268,6 +268,10 @@ fn default_config_paths() -> Vec<PathBuf> {
         PathBuf::from("konnect.toml"),
         PathBuf::from("settings.json"),
     ];
+    // The KiCad plugin's settings dialog saves here, outside the plugin folder,
+    // so reinstalling the plugin keeps the settings. A settings.json an older
+    // plugin left beside the binary still counts when this one is missing.
+    config_paths.push(user_settings_path());
     config_paths.extend(exe_relative_settings_paths());
     config_paths.push(dirs_config_path());
     config_paths
@@ -310,6 +314,12 @@ fn exe_relative_settings_paths() -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+/// `settings.json` in Konnect's user folder, where the plugin's settings
+/// dialog saves it.
+fn user_settings_path() -> PathBuf {
+    dirs_config_path().with_file_name("settings.json")
 }
 
 fn dirs_config_path() -> PathBuf {
@@ -542,6 +552,24 @@ mod tests {
         let source = c.resolve_ipc_address_with(|| None);
         assert_eq!(source, IpcAddressSource::Unresolved);
         assert_eq!(c.ipc_address, "");
+    }
+
+    #[test]
+    fn user_folder_settings_come_before_the_plugin_folder_ones() {
+        let paths = default_config_paths();
+        let user = paths
+            .iter()
+            .position(|path| *path == user_settings_path())
+            .expect("the user-folder settings.json is searched");
+        assert!(user_settings_path().ends_with("konnect/settings.json"));
+        for plugin_path in exe_relative_settings_paths() {
+            let plugin = paths.iter().position(|path| *path == plugin_path).unwrap();
+            assert!(
+                user < plugin,
+                "user folder must win over {}",
+                plugin_path.display()
+            );
+        }
     }
 
     #[test]

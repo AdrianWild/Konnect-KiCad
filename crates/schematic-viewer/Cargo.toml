@@ -1,6 +1,6 @@
 [package]
 name = "schematic-viewer"
-version = "2026.12.3"
+version = "2026.12.6"
 license = "AGPL-3.0-only"
 edition = "2021"
 publish = false

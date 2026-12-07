@@ -171,6 +171,55 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_add_schematic_image(args, ctx).await }
         ),
+        tool!(
+            "list_schematic_texts",
+            "List the free text and text boxes on one schematic sheet: UUID, kind ('text' or \
+             'text_box'), the text, position and rotation. Labels are not included (see \
+             list_schematic_labels). The UUID is what edit_schematic_text and \
+             delete_schematic_text take. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to .kicad_sch file" },
+                    "contains": { "type": "string", "description": "Only texts containing this (case-insensitive)" }
+                },
+                "required": ["schematic"]
+            }),
+            |args, ctx| async move { handle_list_schematic_texts(args, ctx).await }
+        ),
+        tool!(
+            "edit_schematic_text",
+            "Change a free text or text box on a schematic sheet, by UUID: its text, its \
+             position, or both. Everything else about it is kept. Writes the file only if it \
+             did not change since it was read; reopen the sheet in KiCad if it is open there.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to .kicad_sch file" },
+                    "uuid": { "type": "string", "description": "From list_schematic_texts" },
+                    "text": { "type": "string", "description": "New text; a line break is written as a real line break" },
+                    "x": { "type": "number", "description": "New X position in mm (with y)" },
+                    "y": { "type": "number", "description": "New Y position in mm (with x)" }
+                },
+                "required": ["schematic", "uuid"]
+            }),
+            |args, ctx| async move { handle_edit_schematic_text(args, ctx).await }
+        ),
+        tool!(
+            "delete_schematic_text",
+            "Delete a free text or text box from a schematic sheet, by UUID. Writes the file \
+             only if it did not change since it was read; reopen the sheet in KiCad if it is \
+             open there.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to .kicad_sch file" },
+                    "uuid": { "type": "string", "description": "From list_schematic_texts" }
+                },
+                "required": ["schematic", "uuid"]
+            }),
+            |args, ctx| async move { handle_delete_schematic_text(args, ctx).await }
+        ),
     ]
 }
 
@@ -1072,9 +1121,339 @@ async fn handle_add_schematic_image(
     })))
 }
 
+// ─── Free text: list, edit, delete ───────────────────────────────────────────
+
+/// A free text or text box at the top level of a sheet.
+struct SheetText {
+    /// Byte range of its `(text …)` or `(text_box …)` block in the file.
+    range: (usize, usize),
+    kind: &'static str,
+    uuid: String,
+    text: String,
+    x: f64,
+    y: f64,
+    rotation: f64,
+}
+
+/// Every free text and text box of the sheet, in file order. Text inside
+/// symbols, labels and sheets is not free text and is left out.
+fn sheet_texts(content: &str) -> Vec<SheetText> {
+    find_direct_child_blocks(content, "kicad_sch")
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let block = &content[start..end];
+            let kind = if block.starts_with("(text_box") {
+                "text_box"
+            } else if block.starts_with("(text") && !block.starts_with("(text_") {
+                "text"
+            } else {
+                return None;
+            };
+            let node = parse_sexp(block).ok()?;
+            let at = node.find("at");
+            Some(SheetText {
+                range: (start, end),
+                kind,
+                uuid: node.find_str("uuid")?.to_string(),
+                text: node.get(1)?.as_str()?.to_string(),
+                x: at.and_then(|at| at.get_f64(1)).unwrap_or(0.0),
+                y: at.and_then(|at| at.get_f64(2)).unwrap_or(0.0),
+                rotation: at.and_then(|at| at.get_f64(3)).unwrap_or(0.0),
+            })
+        })
+        .collect()
+}
+
+/// End of the quoted string that starts at `start` (the byte after its
+/// closing quote), honouring backslash escapes.
+fn end_of_quoted(content: &str, start: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'"' => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// The sheet's text with this UUID, or the refusal to return.
+fn find_sheet_text(content: &str, uuid: &str) -> Result<SheetText, CallToolResult> {
+    sheet_texts(content)
+        .into_iter()
+        .find(|text| text.uuid == uuid)
+        .ok_or_else(|| {
+            invalid_arg(
+                "uuid",
+                &format!("no free text or text box on this sheet has UUID {uuid}; see list_schematic_texts"),
+            )
+        })
+}
+
+async fn handle_list_schematic_texts(
+    args: &Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let path = get_path(args, "schematic")?;
+    if !is_schematic(&path) {
+        return Ok(invalid_arg("schematic", "must be a .kicad_sch file"));
+    }
+    let needle = args["contains"].as_str().map(str::to_lowercase);
+    let content = read_consistent(&path)?;
+    let texts = sheet_texts(&content)
+        .into_iter()
+        .filter(|text| {
+            needle
+                .as_ref()
+                .is_none_or(|needle| text.text.to_lowercase().contains(needle))
+        })
+        .map(|text| {
+            json!({
+                "uuid": text.uuid,
+                "kind": text.kind,
+                "text": text.text,
+                "x": text.x,
+                "y": text.y,
+                "rotation": text.rotation,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(CallToolResult::json(&json!({
+        "schematic": path.display().to_string(),
+        "count": texts.len(),
+        "texts": texts,
+    })))
+}
+
+async fn handle_edit_schematic_text(
+    args: &Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let path = get_path(args, "schematic")?;
+    if !is_schematic(&path) {
+        return Ok(invalid_arg("schematic", "must be a .kicad_sch file"));
+    }
+    let uuid = match require_str(args, "uuid") {
+        Ok(uuid) => uuid.to_string(),
+        Err(error) => return Ok(error),
+    };
+    let new_text = match args.get("text") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Ok(invalid_arg("text", "must be a string")),
+    };
+    let position = match (
+        args.get("x").and_then(Value::as_f64),
+        args.get("y").and_then(Value::as_f64),
+    ) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+        (None, None) if args.get("x").is_none() && args.get("y").is_none() => None,
+        _ => return Ok(invalid_arg("x", "give both x and y, as numbers in mm")),
+    };
+    if new_text.is_none() && position.is_none() {
+        return Ok(invalid_arg(
+            "text",
+            "give a new text, a new x and y, or both",
+        ));
+    }
+
+    let before = read_consistent(&path)?;
+    let found = match find_sheet_text(&before, &uuid) {
+        Ok(found) => found,
+        Err(refusal) => return Ok(refusal),
+    };
+    let (start, end) = found.range;
+    let mut block = before[start..end].to_string();
+    if let Some((x, y)) = position {
+        // The block's own `(at x y rotation)`, which comes before any nested one.
+        if let Some(at_start) = konnect_sexp::writer::find_block_starts(&block, "at")
+            .first()
+            .copied()
+        {
+            if let Some((_, at_end)) = konnect_sexp::writer::find_balanced_block(&block, at_start) {
+                let replacement = format!("(at {} {} {})", mm(x), mm(y), mm(found.rotation));
+                block.replace_range(at_start..at_end, &replacement);
+            }
+        }
+    }
+    if let Some(text) = &new_text {
+        // The text is the first token after the head: `(text "…"` or `(text_box "…"`.
+        let quote_start = block
+            .find('"')
+            .ok_or_else(|| anyhow::anyhow!("text block has no text"))?;
+        let quote_end = end_of_quoted(&block, quote_start)
+            .ok_or_else(|| anyhow::anyhow!("text block has an unterminated string"))?;
+        block.replace_range(quote_start..quote_end, &quote(text));
+    }
+    let mut after = before.clone();
+    after.replace_range(start..end, &block);
+    parse_sexp(&after).map_err(|error| {
+        anyhow::anyhow!("refusing to write: edited schematic would not parse ({error})")
+    })?;
+    write_atomic_if_unchanged(&path, &before, &after)?;
+
+    let saved = read_consistent(&path)?;
+    let check = match find_sheet_text(&saved, &uuid) {
+        Ok(check) => check,
+        Err(refusal) => return Ok(refusal),
+    };
+    Ok(CallToolResult::json(&json!({
+        "schematic": path.display().to_string(),
+        "uuid": uuid,
+        "kind": check.kind,
+        "text": check.text,
+        "x": check.x,
+        "y": check.y,
+        "note": "Reopen the sheet in KiCad if it is open there; KiCad does not reload a changed file by itself.",
+    })))
+}
+
+async fn handle_delete_schematic_text(
+    args: &Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let path = get_path(args, "schematic")?;
+    if !is_schematic(&path) {
+        return Ok(invalid_arg("schematic", "must be a .kicad_sch file"));
+    }
+    let uuid = match require_str(args, "uuid") {
+        Ok(uuid) => uuid.to_string(),
+        Err(error) => return Ok(error),
+    };
+    let before = read_consistent(&path)?;
+    let found = match find_sheet_text(&before, &uuid) {
+        Ok(found) => found,
+        Err(refusal) => return Ok(refusal),
+    };
+    // Take the block and the indentation and line break in front of it.
+    let (start, end) = found.range;
+    let line_start = before[..start]
+        .rfind(|c: char| !c.is_whitespace())
+        .map_or(0, |last| last + 1);
+    let mut after = before.clone();
+    after.replace_range(line_start..end, "");
+    parse_sexp(&after).map_err(|error| {
+        anyhow::anyhow!("refusing to write: edited schematic would not parse ({error})")
+    })?;
+    write_atomic_if_unchanged(&path, &before, &after)?;
+    let saved = read_consistent(&path)?;
+    anyhow::ensure!(
+        !saved.contains(&format!("\"{uuid}\"")),
+        "the text is still in {} after the write",
+        path.display()
+    );
+    Ok(CallToolResult::json(&json!({
+        "schematic": path.display().to_string(),
+        "deleted": uuid,
+        "kind": found.kind,
+        "text": found.text,
+        "note": "Reopen the sheet in KiCad if it is open there; KiCad does not reload a changed file by itself.",
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_ctx() -> ToolContext {
+        ToolContext::new(
+            crate::tools::ServerConfig {
+                kicad_cli: String::new(),
+                kicad_binary: String::new(),
+                ipc_address: String::new(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    fn reply(result: &CallToolResult) -> Value {
+        match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+                serde_json::from_str(text).unwrap_or(Value::String(text.clone()))
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    const SHEET_WITH_TEXTS: &str = "(kicad_sch\n\t(version 20250114)\n\t(generator \"eeschema\")\n\t(uuid \"00000000-0000-0000-0000-000000000001\")\n\t(paper \"A4\")\n\t(text \"Old note\\nwith a literal\"\n\t\t(exclude_from_sim no)\n\t\t(at 50 60 0)\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n\t\t\t)\n\t\t\t(justify left bottom)\n\t\t)\n\t\t(uuid \"11111111-1111-1111-1111-111111111111\")\n\t)\n\t(text_box \"Box \\\"quoted\\\"\"\n\t\t(exclude_from_sim no)\n\t\t(at 10 20 0)\n\t\t(size 30 10)\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n\t\t\t)\n\t\t)\n\t\t(uuid \"22222222-2222-2222-2222-222222222222\")\n\t)\n\t(label \"NET1\"\n\t\t(at 5 5 0)\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n\t\t\t)\n\t\t)\n\t\t(uuid \"33333333-3333-3333-3333-333333333333\")\n\t)\n)\n";
+
+    #[tokio::test]
+    async fn free_text_is_listed_edited_and_deleted_by_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join("notes.kicad_sch");
+        std::fs::write(&sheet, SHEET_WITH_TEXTS).unwrap();
+        let path = sheet.to_str().unwrap();
+        let ctx = text_ctx();
+
+        // Listed: the text and the text box, not the label.
+        let listed = reply(
+            &handle_list_schematic_texts(&json!({ "schematic": path }), &ctx)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(listed["count"], 2, "{listed}");
+        assert_eq!(listed["texts"][0]["kind"], "text");
+        assert_eq!(listed["texts"][1]["kind"], "text_box");
+        assert_eq!(listed["texts"][1]["text"], "Box \"quoted\"");
+        let filtered = reply(
+            &handle_list_schematic_texts(&json!({ "schematic": path, "contains": "OLD" }), &ctx)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(filtered["count"], 1);
+
+        // Edited: new text with a line break, and moved; the rest kept.
+        let edited = handle_edit_schematic_text(
+            &json!({ "schematic": path, "uuid": "11111111-1111-1111-1111-111111111111",
+                     "text": "Line one\nLine two", "x": 70, "y": 80 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!edited.is_error, "{:?}", reply(&edited));
+        let content = std::fs::read_to_string(&sheet).unwrap();
+        assert!(
+            content.contains("(text \"Line one\\nLine two\""),
+            "{content}"
+        );
+        assert!(content.contains("(at 70 80 0)"));
+        assert!(content.contains("(justify left bottom)"));
+        parse_sexp(&content).unwrap();
+
+        // Deleted: gone, everything else untouched and still valid.
+        let deleted = handle_delete_schematic_text(
+            &json!({ "schematic": path, "uuid": "22222222-2222-2222-2222-222222222222" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!deleted.is_error, "{:?}", reply(&deleted));
+        let content = std::fs::read_to_string(&sheet).unwrap();
+        assert!(!content.contains("text_box"));
+        assert!(content.contains("(label \"NET1\""));
+        assert!(content.contains("Line one"));
+        parse_sexp(&content).unwrap();
+
+        // An unknown UUID is refused and nothing is written.
+        let before = std::fs::read_to_string(&sheet).unwrap();
+        let refused = handle_delete_schematic_text(
+            &json!({ "schematic": path, "uuid": "33333333-3333-3333-3333-333333333333" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_error);
+        assert_eq!(std::fs::read_to_string(&sheet).unwrap(), before);
+    }
 
     #[test]
     fn coordinates_are_written_without_noise() {

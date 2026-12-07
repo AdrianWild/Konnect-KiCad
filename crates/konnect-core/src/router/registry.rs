@@ -64,9 +64,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "sch_drawing",
-        description: "Schematic graphics (rectangles, circles, arcs, polylines), text boxes, embedded PNG/JPEG images, net-class directive labels, bus aliases, and renaming a net's labels",
+        description: "Schematic graphics (rectangles, circles, arcs, polylines), text boxes, embedded PNG/JPEG images, net-class directive labels, bus aliases, renaming a net's labels, and listing, editing or deleting free text",
         category: "schematic",
-        tool_count: 6,
+        tool_count: 9,
     },
     ToolsetMeta {
         name: "sch_export",
@@ -105,6 +105,12 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
         tool_count: 7,
     },
     ToolsetMeta {
+        name: "pcb_routing_edit",
+        description: "Batch routing edits checked for clearance before they apply (delete, add tracks and vias, move vias, one undo step), legal via sites near a point, and length tuning with 45-degree bumps",
+        category: "pcb",
+        tool_count: 3,
+    },
+    ToolsetMeta {
         name: "pcb_annotation",
         description: "Dimensions, barcodes (QR, Data Matrix, Code 39/128) and groups on the live board: add, list, delete or dissolve",
         category: "pcb",
@@ -136,15 +142,15 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "integration",
-        description: "JLCPCB parts database, datasheet URLs, and autorouting for any board: DSN export with KiCad's own exporter, local Freerouting, session import onto the live board",
+        description: "JLCPCB parts database, datasheet URLs, and autorouting for any board: one-call autorouting with escape fan-out and parallel orderings, an experimental native router, DSN export, local Freerouting that stops when it stops improving, session import onto the live board",
         category: "integration",
-        tool_count: 11,
+        tool_count: 13,
     },
     ToolsetMeta {
         name: "verification",
-        description: "DRC, markers in KiCad's DRC panel, design rules, custom DRC rules (length, skew, diff-pair, via count, disallow), DRC/ERC severities, layer constraints, clearance checks, why a pad cannot be routed, KiCAD UI control (ERC is in sch_export)",
+        description: "DRC, markers in KiCad's DRC panel, design rules, custom DRC rules (length, skew, diff-pair, via count, disallow), DRC/ERC severities, layer constraints, clearance checks, why a pad cannot be routed, return paths of fast nets over planes, KiCAD UI control (ERC is in sch_export)",
         category: "verification",
-        tool_count: 16,
+        tool_count: 17,
     },
     ToolsetMeta {
         name: "config",
@@ -154,9 +160,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "design_review",
-        description: "AI-powered design audits: decoupling, connections, power rails, DFM, BOM health, differential-pair order",
+        description: "AI-powered design audits: decoupling, connections, power rails, DFM, BOM health, differential-pair order and skew, connector pin-out between boards",
         category: "review",
-        tool_count: 7,
+        tool_count: 8,
     },
     ToolsetMeta {
         name: "templates",
@@ -218,6 +224,11 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         "pcb_components" => Some(pcb_components::tools()),
         "pcb_routing" => Some(pcb_routing::tools()),
         "pcb_zones" => Some(pcb_zones::tools()),
+        "pcb_routing_edit" => {
+            let mut tools = edit_routing::tools();
+            tools.extend(length_tuning::tools());
+            Some(tools)
+        }
         "pcb_annotation" => Some(pcb_annotation::tools()),
         "placement" => Some(placement::tools()),
         "pcb_export" => Some(pcb_export::tools()),
@@ -227,15 +238,25 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
             tools.extend(library_symbol_edit::tools());
             Some(tools)
         }
-        "integration" => Some(integration::tools()),
+        "integration" => {
+            let mut tools = integration::tools();
+            tools.extend(autoroute_board::tools());
+            tools.extend(native_router::tools());
+            Some(tools)
+        }
         "verification" => {
             let mut tools = verification::tools();
             tools.extend(pcb_live_state::verification_tools());
             tools.extend(drc_rules::tools());
+            tools.extend(return_paths::tools());
             Some(tools)
         }
         "config" => Some(config::tools()),
-        "design_review" => Some(design_review::tools()),
+        "design_review" => {
+            let mut tools = design_review::tools();
+            tools.extend(board_link::tools());
+            Some(tools)
+        }
         "templates" => Some(templates::tools()),
         "manufacturing" => Some(manufacturing::tools()),
         _ => None,

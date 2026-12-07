@@ -149,14 +149,16 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "route_specctra_dsn",
-            "Route an existing Specctra DSN through the local Freerouting JAR's native headless MCP server and create a new SES file. Uses the documented session/job state machine, never sends board data to a cloud service, and never replaces an existing output.",
+            "Route an existing Specctra DSN through the local Freerouting JAR's native headless MCP server and create a new SES file. Uses the documented session/job state machine, never sends board data to a cloud service, and never replaces an existing output. By default Konnect stops the job once its best pass score has stopped improving (stop_after_stale_passes) and keeps Freerouting's best board; the result lists every pass's score and unrouted count.",
             json!({
                 "type": "object",
                 "properties": {
                     "dsn_path": { "type": "string", "description": "Existing Specctra .dsn input" },
                     "ses_output_path": { "type": "string", "description": "New .ses output path; existing files are never replaced" },
                     "jar_path": { "type": "string", "description": freerouting_jar_path_description() },
-                    "max_passes": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "max_passes": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Auto-routing pass limit. Unset with early stopping on: 100, so the stop rule ends the run. Unset with it off: the Freerouting configuration's limit." },
+                    "stop_after_stale_passes": { "type": "integer", "minimum": 0, "maximum": 100, "default": DEFAULT_STOP_AFTER_STALE_PASSES, "description": "Stop once this many passes in a row have not raised the best score by more than min_improvement; Freerouting then returns its best board. 0 = off (Freerouting's own rule: 10 passes)." },
+                    "min_improvement": { "type": "number", "minimum": 0, "maximum": 1000, "default": 0.5, "description": "Score rise that counts as an improvement for stop_after_stale_passes (Freerouting's own rule uses 0.5)." },
                     "optimizer_enabled": { "type": "boolean" },
                     "job_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
                     "overall_timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 900 }
@@ -175,7 +177,12 @@ pub fn tools() -> Vec<ToolDef> {
              job (their pads stay as obstacles); use it for plane nets, then fanout_plane_pads. \
              Route the result with route_specctra_dsn and bring it back with \
              import_specctra_session. Without KiCad's Python (KiCad 11 drops it), Konnect writes \
-             the DSN itself from the live board.",
+             the DSN itself from the live board. Options for Freerouting, all off by default: \
+             'planes' drop removes copper-zone planes (they block vias; re-pour after import), \
+             'keepouts' drop removes rule-area keepouts (board cutouts stay), 'protect_nets' keeps \
+             those nets' existing wiring and leaves other nets' unlocked wiring free to rip up \
+             ('free_existing' drops it instead), 'layer_rules' limits nets or classes to some \
+             layers.",
             json!({
                 "type": "object",
                 "properties": {
@@ -188,6 +195,27 @@ pub fn tools() -> Vec<ToolDef> {
                         "description": "Nets the autorouter should leave alone, e.g. ['GND'] for a ground plane"
                     },
                     "exporter": { "type": "string", "enum": ["auto", "kicad", "konnect"], "default": "auto", "description": "'kicad': KiCad's own exporter through KiCad's Python. 'konnect': Konnect's writer from KiCad's live board data (board must be open in KiCad; works on KiCad 11, which drops the Python module). 'auto': KiCad's when its Python is available, else Konnect's." },
+                    "planes": { "type": "string", "enum": ["keep", "drop"], "default": "keep", "description": "'drop' leaves copper zones (Specctra planes) out of the DSN, so they no longer block vias. Freerouting does not join SMD pads to planes anyway; delete or refill the pours after import." },
+                    "keepouts": { "type": "string", "enum": ["keep", "drop"], "default": "keep", "description": "'drop' leaves rule-area keepouts (keepout, wire_keepout, via_keepout) out of the DSN. Holes in the board outline always stay. Konnect's writer exports no rule areas, so this only changes KiCad's DSN." },
+                    "protect_nets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Nets whose existing tracks and vias Freerouting must keep (written as type protect). The unlocked existing wiring of every other routed net is then written as type normal, which Freerouting may rip up and re-route; import the result in replace mode for those nets. Locked routing always stays fixed."
+                    },
+                    "free_existing": { "type": "boolean", "default": false, "description": "Leave the unlocked existing wiring of routed nets not in protect_nets out of the DSN, so Freerouting routes them from scratch. Import the result in replace mode for those nets." },
+                    "layer_rules": {
+                        "type": "array",
+                        "description": "Copper layers a net or net class may route on, e.g. [{\"class\": \"Default\", \"allowed_layers\": [\"F.Cu\", \"B.Cu\"]}] to keep fast nets off an inner layer. Written as (circuit (use_layer ...)) in the class; a net rule moves the net into a class of its own with its old class's widths and clearances. Layer names as the DSN writes them (KiCad's exporter uses the names shown in the editor). Freerouting routes no wires on a layer the DSN types 'power'.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "net": { "type": "string", "description": "One net; give net or class, not both" },
+                                "class": { "type": "string", "description": "A net class, by KiCad name (Default) or DSN name (kicad_default)" },
+                                "allowed_layers": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                            },
+                            "required": ["allowed_layers"]
+                        }
+                    },
                     "board_source": crate::tools::board_source::board_source_schema()
                 },
                 "required": ["board", "output_path"]
@@ -203,9 +231,12 @@ pub fn tools() -> Vec<ToolDef> {
              step Ctrl+Z undoes. Works for any board and any DSN: no Konnect manifest is needed. \
              Never moves a footprint (the session's placement section is ignored), skips routing \
              already on the board and fixed wiring, and refuses before changing anything when a \
-             net or layer is not on the board or the routing does not land on the board's pads. \
+             net or layer is not on the board or the routing does not land on the board's pads \
+             (or on the same net's existing tracks and vias). \
              mode 'add' keeps existing routing; 'replace' first removes the unlocked tracks and \
-             vias of every net the session routes (locked routing stays). Run with dry_run first. \
+             vias of every net the session routes (locked routing stays). 'nets' / 'exclude_nets' \
+             import only some nets, so one session can go in as two calls, e.g. high-speed nets \
+             in add mode and the rest in replace mode. Run with dry_run first. \
              The board is not saved.",
             json!({
                 "type": "object",
@@ -215,7 +246,9 @@ pub fn tools() -> Vec<ToolDef> {
                     "mode": { "type": "string", "enum": ["add", "replace"], "default": "add" },
                     "via_drill_mm": { "type": "number", "description": "Drill for a via padstack whose name does not carry one. KiCad's exporter writes it into the name (Via[0-1]_600:300_um), so this is only needed for hand-built DSNs." },
                     "skip_unknown_nets": { "type": "boolean", "default": false, "description": "Leave out routing on nets the board no longer has (and name them) instead of refusing the import" },
-                    "dry_run": { "type": "boolean", "default": false, "description": "Report what would be created and removed without changing the board" }
+                    "dry_run": { "type": "boolean", "default": false, "description": "Report what would be created and removed without changing the board" },
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Import only the routing of these nets (default: every net in the session). In replace mode only these nets' old routing is removed." },
+                    "exclude_nets": { "type": "array", "items": { "type": "string" }, "description": "Leave the routing of these nets out of the import" }
                 },
                 "required": ["board", "ses_path"]
             }),
@@ -2406,16 +2439,50 @@ async fn handle_route_specctra_dsn(
         .map_err(|_| anyhow::anyhow!("max_passes is too large"))?;
     let job_timeout_seconds = args["job_timeout_seconds"].as_u64();
     let overall_timeout_seconds = args["overall_timeout_seconds"].as_u64().unwrap_or(900);
+    let stop_rule = crate::freerouting_mcp::StopRule {
+        stale_passes: match args.get("stop_after_stale_passes") {
+            None | Some(serde_json::Value::Null) => DEFAULT_STOP_AFTER_STALE_PASSES,
+            Some(value) => value
+                .as_u64()
+                .and_then(|passes| u32::try_from(passes).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("stop_after_stale_passes must be an integer from 0 to 100")
+                })?,
+        },
+        min_improvement: match args.get("min_improvement") {
+            None | Some(serde_json::Value::Null) => 0.5,
+            Some(value) => value
+                .as_f64()
+                .ok_or_else(|| anyhow::anyhow!("min_improvement must be a number"))?,
+        },
+    };
     let settings = crate::freerouting_mcp::RouteSettings {
         max_passes,
         optimizer_enabled: args["optimizer_enabled"].as_bool(),
         job_timeout_seconds,
-        poll_interval: std::time::Duration::from_secs(3),
+        // Passes take about 0.5-3 s; poll faster when watching for
+        // stagnation so the stop lands close to the pass that triggered it.
+        poll_interval: std::time::Duration::from_secs(if stop_rule.stale_passes > 0 {
+            2
+        } else {
+            3
+        }),
         overall_timeout: std::time::Duration::from_secs(overall_timeout_seconds),
     };
-    let evidence = crate::freerouting_mcp::route_local(&jar, &dsn, &ses_output, &settings)
-        .await
-        .map_err(|error| anyhow::anyhow!("Freerouting MCP routing failed: {error:#}"))?;
+    let evidence = crate::freerouting_mcp::route_local_with_stop(
+        &jar,
+        &dsn,
+        &ses_output,
+        &settings,
+        stop_rule,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("Freerouting MCP routing failed: {error:#}"))?;
+    let passes = evidence
+        .passes
+        .iter()
+        .map(|pass| json!([pass.pass, pass.score, pass.unrouted]))
+        .collect::<Vec<_>>();
     Ok(CallToolResult::json(&json!({
         "success": true,
         "method": "local_freerouting_native_mcp",
@@ -2442,9 +2509,22 @@ async fn handle_route_specctra_dsn(
         "final_state": evidence.final_state,
         "poll_count": evidence.poll_count,
         "elapsed_seconds": evidence.elapsed_seconds,
-        "ses_bytes": evidence.ses_bytes
+        "ses_bytes": evidence.ses_bytes,
+        "final_score": evidence.final_score,
+        "final_unrouted": evidence.final_unrouted,
+        "passes_run": evidence.passes.len(),
+        "best_pass": evidence.best_pass,
+        "passes": {
+            "columns": ["pass", "score", "unrouted"],
+            "rows": passes
+        },
+        "stopped_early": evidence.stopped_early,
+        "stop_reason": evidence.stop_reason
     })))
 }
+
+/// Default for `route_specctra_dsn`'s `stop_after_stale_passes`.
+const DEFAULT_STOP_AFTER_STALE_PASSES: u32 = 7;
 
 #[cfg(test)]
 mod freerouting_tests {

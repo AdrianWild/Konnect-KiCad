@@ -51,6 +51,18 @@ const REQUIRED_TOOLS: &[&str] = &[
     "download_job_output_to_local_file",
 ];
 
+/// Tools needed to stop a job early and still get its routing back.
+const EARLY_STOP_TOOLS: &[&str] = &["get_job_logs", "cancel_job", "stream_job_output_file"];
+
+/// How often the job state is polled after Konnect has cancelled it; the
+/// cancel takes effect within the pass in progress, usually well under 3 s.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Pass cap used when early stopping is on and the caller set none, so the
+/// stagnation rule ends the run rather than a pass limit from the user's
+/// Freerouting configuration.
+const EARLY_STOP_MAX_PASSES: u32 = 100;
+
 #[derive(Debug, Clone)]
 pub(crate) struct RouteSettings {
     pub max_passes: Option<u32>,
@@ -58,6 +70,39 @@ pub(crate) struct RouteSettings {
     pub job_timeout_seconds: Option<u64>,
     pub poll_interval: Duration,
     pub overall_timeout: Duration,
+}
+
+/// When Konnect stops a Freerouting job early: once the best pass score has
+/// not risen by more than `min_improvement` for `stale_passes` passes in a
+/// row. `stale_passes == 0` leaves stopping to Freerouting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StopRule {
+    pub stale_passes: u32,
+    pub min_improvement: f64,
+}
+
+impl StopRule {
+    /// Early stopping off: Freerouting decides when to stop.
+    #[cfg(test)]
+    pub const OFF: StopRule = StopRule {
+        stale_passes: 0,
+        min_improvement: 0.5,
+    };
+
+    fn enabled(self) -> bool {
+        self.stale_passes > 0
+    }
+}
+
+/// One finished auto-routing pass, as Freerouting logs it. A higher score is
+/// better.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct PassResult {
+    pub pass: u32,
+    pub score: f64,
+    pub unrouted: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub violations: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +115,16 @@ pub(crate) struct RouteEvidence {
     pub ses_bytes: u64,
     pub server_protocol_version: String,
     pub diagnostics_path: Option<String>,
+    /// Auto-routing passes in order (empty when the server has no logs tool).
+    pub passes: Vec<PassResult>,
+    pub best_pass: Option<u32>,
+    /// True when Konnect cancelled the job because it stopped improving.
+    pub stopped_early: bool,
+    pub stop_reason: String,
+    /// Score and unrouted count of the board in the SES, from Freerouting's
+    /// job statistics.
+    pub final_score: Option<f64>,
+    pub final_unrouted: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,13 +190,29 @@ pub(crate) async fn probe_local(jar: &Path) -> BridgeProbe {
     }
 }
 
+/// Routes with early stopping off; kept for the tests that drive Freerouting.
+#[cfg(test)]
 pub(crate) async fn route_local(
     jar: &Path,
     dsn: &Path,
     ses_output: &Path,
     settings: &RouteSettings,
 ) -> Result<RouteEvidence> {
+    route_local_with_stop(jar, dsn, ses_output, settings, StopRule::OFF).await
+}
+
+/// Routes a DSN through the local Freerouting JAR. With `stop_rule` on, it
+/// stops the job once it has stopped improving (see [`StopRule`]) and keeps
+/// the best board Freerouting found.
+pub(crate) async fn route_local_with_stop(
+    jar: &Path,
+    dsn: &Path,
+    ses_output: &Path,
+    settings: &RouteSettings,
+    stop_rule: StopRule,
+) -> Result<RouteEvidence> {
     validate_inputs(jar, dsn, ses_output, settings)?;
+    validate_stop_rule(stop_rule)?;
     if let Some(parent) = ses_output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -162,7 +233,7 @@ pub(crate) async fn route_local(
     let started = Instant::now();
     let route_result = match timeout(
         settings.overall_timeout,
-        run_state_machine(&mut client, dsn, &temporary, settings, started),
+        run_state_machine(&mut client, dsn, &temporary, settings, stop_rule, started),
     )
     .await
     {
@@ -286,11 +357,22 @@ fn validate_inputs(
     Ok(())
 }
 
+fn validate_stop_rule(rule: StopRule) -> Result<()> {
+    if rule.stale_passes > 100 {
+        bail!("stop_after_stale_passes must be between 0 and 100");
+    }
+    if !rule.min_improvement.is_finite() || !(0.0..=1000.0).contains(&rule.min_improvement) {
+        bail!("min_improvement must be between 0 and 1000");
+    }
+    Ok(())
+}
+
 async fn run_state_machine(
     client: &mut LocalMcpClient,
     dsn: &Path,
     temporary: &Path,
     settings: &RouteSettings,
+    stop_rule: StopRule,
     started: Instant,
 ) -> Result<RouteEvidence> {
     let tools = client.list_tools().await?;
@@ -323,16 +405,28 @@ async fn run_state_machine(
         )
         .await?;
 
+    let can_stop_early = EARLY_STOP_TOOLS
+        .iter()
+        .all(|name| tools.contains_key(*name));
+    let stop_early = stop_rule.enabled() && can_stop_early;
+
+    // Freerouting 2.5 advertises camelCase keys (maxPasses, jobTimeoutString)
+    // in this tool's schema but silently ignores them; only the snake_case
+    // names of its settings file take effect (checked against the echoed
+    // router_settings).
     let mut job_settings = Map::new();
-    if let Some(max_passes) = settings.max_passes {
-        job_settings.insert("maxPasses".to_string(), json!(max_passes));
+    let max_passes = settings
+        .max_passes
+        .or(stop_early.then_some(EARLY_STOP_MAX_PASSES));
+    if let Some(max_passes) = max_passes {
+        job_settings.insert("max_passes".to_string(), json!(max_passes));
     }
     if let Some(enabled) = settings.optimizer_enabled {
         job_settings.insert("optimizer".to_string(), json!({ "enabled": enabled }));
     }
     if let Some(seconds) = settings.job_timeout_seconds {
         job_settings.insert(
-            "jobTimeoutString".to_string(),
+            "job_timeout".to_string(),
             Value::String(duration_string(seconds)),
         );
     }
@@ -351,28 +445,92 @@ async fn run_state_machine(
         .call_tool("start_job", json!({ "path": { "jobId": job_id } }))
         .await?;
 
+    let job_path = json!({ "path": { "jobId": job_id } });
+    let mut progress = PassProgress::default();
+    let mut cancelled_by_konnect = false;
+    let mut cancel_failure: Option<String> = None;
     let mut poll_count = 0u32;
-    let final_state = loop {
+    let (final_state, final_details) = loop {
         let details = client
-            .call_tool("get_job_details", json!({ "path": { "jobId": job_id } }))
+            .call_tool("get_job_details", job_path.clone())
             .await?;
         poll_count = poll_count.saturating_add(1);
         let state = required_string(&details, &["state", "status"], "job state")?;
         match state.to_ascii_uppercase().as_str() {
-            "COMPLETED" => break "COMPLETED".to_string(),
+            "COMPLETED" => break ("COMPLETED".to_string(), details),
+            "CANCELLED" | "CANCELED" if cancelled_by_konnect => {
+                break ("CANCELLED".to_string(), details)
+            }
             "FAILED" | "CANCELLED" | "CANCELED" => {
                 bail!("Freerouting job {job_id} ended in state {state}")
             }
-            _ => tokio::time::sleep(settings.poll_interval).await,
+            _ => {}
         }
+        let watching = stop_early && !cancelled_by_konnect && cancel_failure.is_none();
+        if watching && state.eq_ignore_ascii_case("RUNNING") {
+            let logs = client.call_tool("get_job_logs", job_path.clone()).await?;
+            progress.record_all(passes_from_logs(&logs), stop_rule);
+            // Only the routing stage is cut short. The optimizer runs only on
+            // a fully routed board, and a cancel there would discard its work.
+            let routing = find_string(&details, &["stage"])
+                .is_some_and(|stage| stage.eq_ignore_ascii_case("ROUTING"));
+            if routing && progress.should_stop(stop_rule) {
+                // On cancel Freerouting finishes the pass in progress early
+                // and restores the best-scoring board it has seen.
+                match client.call_tool("cancel_job", job_path.clone()).await {
+                    Ok(_) => cancelled_by_konnect = true,
+                    // The job may have finished between poll and cancel; the
+                    // next poll says which, and routing carries on regardless.
+                    Err(error) => cancel_failure = Some(format!("{error:#}")),
+                }
+                continue;
+            }
+        }
+        let wait = if cancelled_by_konnect {
+            CANCEL_POLL_INTERVAL
+        } else {
+            settings.poll_interval
+        };
+        tokio::time::sleep(wait).await;
     };
 
-    client
-        .call_tool(
-            "download_job_output_to_local_file",
-            json!({ "jobId": job_id, "filePath": absolute_utf8(temporary)? }),
-        )
-        .await?;
+    // Passes logged after the cancel are the interrupted pass, which is not a
+    // full pass; the final statistics below describe the board actually kept.
+    if !cancelled_by_konnect && tools.contains_key("get_job_logs") {
+        let logs = client.call_tool("get_job_logs", job_path.clone()).await?;
+        progress.record_all(passes_from_logs(&logs), stop_rule);
+    }
+
+    if cancelled_by_konnect {
+        // After a cancel the download tools refuse ("has no valid output"),
+        // but the output stream still serves the restored best board.
+        let stream = client
+            .call_tool("stream_job_output_file", job_path.clone())
+            .await?;
+        let sse = stream
+            .get("parsedTextContent")
+            .and_then(|content| find_string(content, &["text"]))
+            .context("Freerouting output stream returned no event text")?;
+        let ses = ses_from_output_stream(&sse)?;
+        tokio::fs::write(temporary, ses)
+            .await
+            .with_context(|| format!("write Freerouting SES {}", temporary.display()))?;
+    } else {
+        client
+            .call_tool(
+                "download_job_output_to_local_file",
+                json!({ "jobId": job_id, "filePath": absolute_utf8(temporary)? }),
+            )
+            .await?;
+    }
+
+    let stop_reason = stop_reason(
+        stop_rule,
+        can_stop_early,
+        cancelled_by_konnect,
+        cancel_failure.as_deref(),
+        &progress,
+    );
     Ok(RouteEvidence {
         session_id,
         job_id,
@@ -382,7 +540,199 @@ async fn run_state_machine(
         ses_bytes: 0,
         server_protocol_version: client.server_protocol_version.clone(),
         diagnostics_path: None,
+        best_pass: progress.best().map(|best| best.pass),
+        passes: progress.passes,
+        stopped_early: cancelled_by_konnect,
+        stop_reason,
+        final_score: find_number(&final_details, "normalized_score"),
+        final_unrouted: find_number(&final_details, "unrouted_connections")
+            .map(|count| count as u64),
     })
+}
+
+/// Pass history and stagnation count for a running job.
+#[derive(Debug, Default)]
+struct PassProgress {
+    passes: Vec<PassResult>,
+    /// Score of the last pass that counted as an improvement.
+    reference_score: Option<f64>,
+    /// Passes since the last improvement.
+    stale_passes: u32,
+}
+
+impl PassProgress {
+    /// Adds the passes not seen yet; the logs come back whole on every poll.
+    fn record_all(&mut self, passes: Vec<PassResult>, rule: StopRule) {
+        for pass in passes {
+            self.record(pass, rule);
+        }
+    }
+
+    fn record(&mut self, pass: PassResult, rule: StopRule) {
+        if self
+            .passes
+            .last()
+            .is_some_and(|last| pass.pass <= last.pass)
+        {
+            return;
+        }
+        let improved = self
+            .reference_score
+            .is_none_or(|reference| pass.score > reference + rule.min_improvement);
+        if improved {
+            self.reference_score = Some(pass.score);
+            self.stale_passes = 0;
+        } else {
+            self.stale_passes = self.stale_passes.saturating_add(1);
+        }
+        self.passes.push(pass);
+    }
+
+    fn should_stop(&self, rule: StopRule) -> bool {
+        rule.enabled() && self.stale_passes >= rule.stale_passes
+    }
+
+    /// Highest-scoring pass; the earliest one on a tie.
+    fn best(&self) -> Option<&PassResult> {
+        self.passes
+            .iter()
+            .fold(None, |best: Option<&PassResult>, pass| match best {
+                Some(best) if best.score >= pass.score => Some(best),
+                _ => Some(pass),
+            })
+    }
+}
+
+fn stop_reason(
+    rule: StopRule,
+    can_stop_early: bool,
+    cancelled_by_konnect: bool,
+    cancel_failure: Option<&str>,
+    progress: &PassProgress,
+) -> String {
+    if !rule.enabled() {
+        return "early stopping is off; Freerouting ran until its pass limit or its own \
+                stop rule"
+            .to_string();
+    }
+    if !can_stop_early {
+        return format!(
+            "early stopping unavailable: this Freerouting MCP server lacks one of {}; \
+             it ran to its own end",
+            EARLY_STOP_TOOLS.join(", ")
+        );
+    }
+    if let Some(error) = cancel_failure {
+        return format!("cancel_job failed, so Freerouting ran to its own end: {error}");
+    }
+    if cancelled_by_konnect {
+        let best = progress
+            .best()
+            .map(|best| format!("score {:.2} at pass {}", best.score, best.pass))
+            .unwrap_or_else(|| "no score".to_string());
+        return format!(
+            "best {best} did not improve by more than {} for {} passes; Konnect cancelled \
+             the job and Freerouting kept its best board",
+            rule.min_improvement, rule.stale_passes
+        );
+    }
+    "Freerouting finished before the stop rule triggered".to_string()
+}
+
+/// Auto-routing pass results from a `get_job_logs` response, in log order.
+fn passes_from_logs(logs: &Value) -> Vec<PassResult> {
+    let mut messages = Vec::new();
+    collect_strings(logs, "message", &mut messages);
+    messages
+        .into_iter()
+        .filter_map(|message| parse_pass_line(&message))
+        .collect()
+}
+
+fn collect_strings(value: &Value, key: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Object(object) => {
+            for (name, child) in object {
+                match child {
+                    Value::String(text) if name == key => out.push(text.clone()),
+                    _ => collect_strings(child, key, out),
+                }
+            }
+        }
+        Value::Array(values) => values
+            .iter()
+            .for_each(|child| collect_strings(child, key, out)),
+        _ => {}
+    }
+}
+
+/// Parses a line like "Auto-routing pass #22 on board '…' was completed in
+/// 1.18 seconds with score 964.26 (6 unrouted and 2 violations), …".
+fn parse_pass_line(message: &str) -> Option<PassResult> {
+    let (_, after_marker) = message.split_once("Auto-routing pass #")?;
+    let digits: String = after_marker
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let pass = digits.parse().ok()?;
+    // Search from the end so text in the board name cannot match.
+    let (_, after_score) = after_marker.rsplit_once(" with score ")?;
+    let (score, rest) = after_score.split_once(" (")?;
+    let score: f64 = score.trim().parse().ok()?;
+    let (unrouted, rest) = rest.split_once(" unrouted")?;
+    let unrouted = unrouted.trim().parse().ok()?;
+    let violations = rest
+        .trim_start()
+        .strip_prefix("and ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|count| count.parse().ok());
+    score.is_finite().then_some(PassResult {
+        pass,
+        score,
+        unrouted,
+        violations,
+    })
+}
+
+/// Decodes the SES from a `stream_job_output_file` server-sent event stream.
+/// Each event's `data:` lines join into a JSON object whose `data` field is
+/// the base64 file; the last such event wins.
+fn ses_from_output_stream(stream: &str) -> Result<String> {
+    use base64::Engine as _;
+    let normalized = stream.replace("\r\n", "\n");
+    let mut output = None;
+    for event in normalized.split("\n\n") {
+        let payload = event
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|data| data.strip_prefix(' ').unwrap_or(data))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let Ok(object) = serde_json::from_str::<Value>(&payload) else {
+            continue;
+        };
+        if let Some(encoded) = object.get("data").and_then(Value::as_str) {
+            output = Some((encoded.to_string(), object));
+        }
+    }
+    let (encoded, object) = output.context("Freerouting output stream carried no file data")?;
+    if let Some(format) = object.get("format").and_then(Value::as_str) {
+        if !format.eq_ignore_ascii_case("SES") {
+            bail!("Freerouting output stream carried a {format} file, not SES");
+        }
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .context("decode Freerouting output stream")?;
+    if let Some(size) = object.get("size").and_then(Value::as_u64) {
+        if size != bytes.len() as u64 {
+            bail!(
+                "Freerouting output stream size mismatch: announced {size}, got {}",
+                bytes.len()
+            );
+        }
+    }
+    String::from_utf8(bytes).context("Freerouting SES is not UTF-8")
 }
 
 fn validate_tool_contracts(tools: &BTreeMap<String, Value>) -> Result<()> {
@@ -715,6 +1065,18 @@ fn find_string(value: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
+/// First number stored under `key` anywhere in `value`.
+fn find_number(value: &Value, key: &str) -> Option<f64> {
+    match value {
+        Value::Object(object) => object
+            .get(key)
+            .and_then(Value::as_f64)
+            .or_else(|| object.values().find_map(|child| find_number(child, key))),
+        Value::Array(values) => values.iter().find_map(|child| find_number(child, key)),
+        _ => None,
+    }
+}
+
 fn absolute_utf8(path: &Path) -> Result<String> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -892,6 +1254,257 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             "router failed at pass 3"
+        );
+    }
+
+    fn pass_line(pass: u32, score: f64, unrouted: u32) -> String {
+        format!(
+            "[6A0D19] Auto-routing pass #{pass} on board 'd4572730' was completed in 1.18 \
+             seconds with score {score:.2} ({unrouted} unrouted and 2 violations), using 29.86 \
+             CPU seconds and the job allocated 40.37 GB of memory so far."
+        )
+    }
+
+    fn passes(scores: &[f64]) -> Vec<PassResult> {
+        scores
+            .iter()
+            .enumerate()
+            .map(|(index, &score)| PassResult {
+                pass: index as u32 + 1,
+                score,
+                unrouted: 0,
+                violations: None,
+            })
+            .collect()
+    }
+
+    /// Pass number at which `rule` stops a run with these scores, if any.
+    fn stop_pass(scores: &[f64], rule: StopRule) -> Option<u32> {
+        let mut progress = PassProgress::default();
+        for pass in passes(scores) {
+            let number = pass.pass;
+            progress.record(pass, rule);
+            if progress.should_stop(rule) {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    /// Pass scores Freerouting 2.5 logged on a dense 4-layer board (snowCrash,
+    /// no planes, max_passes 100); it stopped itself after pass 24.
+    const DENSE_BOARD_SCORES: [f64; 24] = [
+        827.36, 898.79, 928.55, 904.74, 940.45, 952.36, 958.31, 958.31, 952.36, 952.36, 952.36,
+        958.31, 952.36, 964.26, 952.36, 964.26, 958.31, 964.26, 946.41, 964.26, 958.31, 964.26,
+        946.41, 964.26,
+    ];
+
+    #[test]
+    fn pass_lines_are_parsed_and_other_lines_ignored() {
+        assert_eq!(
+            parse_pass_line(&pass_line(22, 964.26, 6)),
+            Some(PassResult {
+                pass: 22,
+                score: 964.26,
+                unrouted: 6,
+                violations: Some(2)
+            })
+        );
+        for other in [
+            "[6A0D19] Fanout pass #3 on board 'b4ec' completed in 0.97 seconds with 64 SMD pins fanouted",
+            "[6A0D19] Auto-routing stage completed: started with 222 unrouted nets, completed in \
+             26.78 seconds, final score: 898.79 (17 unrouted and 2 violations)",
+            "Auto-routing pass #x on board 'b' was completed with score 1.0 (1 unrouted)",
+        ] {
+            assert_eq!(parse_pass_line(other), None, "{other}");
+        }
+        // A board name that mimics the score text does not confuse the parser.
+        let tricky = "Auto-routing pass #4 on board 'with score 1 (9 unrouted' was completed \
+                      in 1 seconds with score 10.50 (3 unrouted and 1 violation), done";
+        let parsed = parse_pass_line(tricky).unwrap();
+        assert_eq!((parsed.pass, parsed.score, parsed.unrouted), (4, 10.5, 3));
+        assert_eq!(parsed.violations, Some(1));
+    }
+
+    #[test]
+    fn passes_are_read_from_a_get_job_logs_response() {
+        let body = json!([
+            { "type": "Info", "message": "[A] Loading board file 'J-A.dsn'..." },
+            { "type": "Info", "message": pass_line(1, 827.36, 29) },
+            { "type": "Info", "message": pass_line(2, 898.79, 17) }
+        ]);
+        let response = expand_text_content(json!({
+            "content": [{ "type": "text", "text": json!({ "status": 200, "body": body }).to_string() }]
+        }));
+        let found = passes_from_logs(&response);
+        assert_eq!(
+            found
+                .iter()
+                .map(|pass| (pass.pass, pass.unrouted))
+                .collect::<Vec<_>>(),
+            [(1, 29), (2, 17)]
+        );
+    }
+
+    #[test]
+    fn stagnation_stops_after_the_set_number_of_flat_passes() {
+        let rule = |stale_passes| StopRule {
+            stale_passes,
+            min_improvement: 0.5,
+        };
+        // Best rises until pass 7, then not again until pass 14.
+        assert_eq!(stop_pass(&DENSE_BOARD_SCORES, rule(3)), Some(10));
+        assert_eq!(stop_pass(&DENSE_BOARD_SCORES, rule(5)), Some(12));
+        assert_eq!(stop_pass(&DENSE_BOARD_SCORES, rule(7)), Some(21));
+        // Freerouting's own rule (10 flat passes) would also have ended at 24.
+        assert_eq!(stop_pass(&DENSE_BOARD_SCORES, rule(10)), Some(24));
+        assert_eq!(stop_pass(&DENSE_BOARD_SCORES, StopRule::OFF), None);
+    }
+
+    #[test]
+    fn small_gains_do_not_reset_the_stale_count() {
+        let rule = StopRule {
+            stale_passes: 3,
+            min_improvement: 0.5,
+        };
+        // A +0.4 rise is not more than 0.5, so it does not count.
+        assert_eq!(stop_pass(&[100.0, 100.4, 100.4, 100.2], rule), Some(4));
+        // Creeping gains add up: 100.0 -> 100.6 counts once it passes 0.5.
+        assert_eq!(
+            stop_pass(&[100.0, 100.3, 100.6, 100.9, 101.0, 101.0], rule),
+            Some(6)
+        );
+        // With no threshold any rise counts.
+        let strict = StopRule {
+            min_improvement: 0.0,
+            ..rule
+        };
+        assert_eq!(
+            stop_pass(&[100.0, 100.1, 100.2, 100.3, 100.3], strict),
+            None
+        );
+    }
+
+    #[test]
+    fn best_pass_is_the_earliest_highest_score_and_repeats_are_ignored() {
+        let mut progress = PassProgress::default();
+        progress.record_all(passes(&DENSE_BOARD_SCORES[..16]), StopRule::OFF);
+        // The whole log arrives again on the next poll.
+        progress.record_all(passes(&DENSE_BOARD_SCORES[..18]), StopRule::OFF);
+        assert_eq!(progress.passes.len(), 18);
+        assert_eq!(progress.best().map(|best| best.pass), Some(14));
+        assert_eq!(PassProgress::default().best(), None);
+    }
+
+    #[test]
+    fn stop_rule_bounds_are_enforced() {
+        assert!(validate_stop_rule(StopRule::OFF).is_ok());
+        for bad in [
+            StopRule {
+                stale_passes: 101,
+                min_improvement: 0.5,
+            },
+            StopRule {
+                stale_passes: 3,
+                min_improvement: -1.0,
+            },
+            StopRule {
+                stale_passes: 3,
+                min_improvement: f64::NAN,
+            },
+        ] {
+            assert!(validate_stop_rule(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn output_stream_event_decodes_to_the_ses() {
+        use base64::Engine as _;
+        let ses = "(session \"J-1\"\n  (base_design \"J-1\"))\n";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(ses);
+        // Freerouting pretty-prints the JSON, one `data:` line per JSON line.
+        let event = format!(
+            "id: 1796606376172\ndata: {{\ndata:   \"job_id\": \"j\",\ndata:   \"data\": \
+             \"{encoded}\",\ndata:   \"size\": {},\ndata:   \"format\": \"SES\"\ndata: }}\n\n",
+            ses.len()
+        );
+        assert_eq!(ses_from_output_stream(&event).unwrap(), ses);
+
+        let wrong_size = event.replace(&format!("\"size\": {}", ses.len()), "\"size\": 1");
+        assert!(ses_from_output_stream(&wrong_size).is_err());
+        let wrong_format = event.replace("\"SES\"", "\"DSN\"");
+        assert!(ses_from_output_stream(&wrong_format).is_err());
+        assert!(ses_from_output_stream("id: 1\ndata: {}\n\n").is_err());
+    }
+
+    #[test]
+    fn job_statistics_are_found_in_wrapped_details() {
+        let details = expand_text_content(json!({
+            "content": [{ "type": "text", "text": json!({
+                "status": 200,
+                "body": { "state": "CANCELLED", "statistics": {
+                    "unrouted_connections": 12, "normalized_score": 928.5492
+                } }
+            }).to_string() }]
+        }));
+        assert_eq!(find_number(&details, "unrouted_connections"), Some(12.0));
+        assert_eq!(find_number(&details, "normalized_score"), Some(928.5492));
+    }
+
+    /// Measures early stopping on a real board. Set FREEROUTING_JAR,
+    /// FREEROUTING_DSN and STALE_PASSES (0 = off); prints one summary line.
+    #[tokio::test]
+    #[ignore = "requires Java, FREEROUTING_JAR and FREEROUTING_DSN"]
+    async fn measure_early_stop_on_a_real_board() {
+        let jar = PathBuf::from(std::env::var_os("FREEROUTING_JAR").expect("set FREEROUTING_JAR"));
+        let dsn = PathBuf::from(std::env::var_os("FREEROUTING_DSN").expect("set FREEROUTING_DSN"));
+        let stale_passes = std::env::var("STALE_PASSES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(5);
+        let temp = tempfile::tempdir().unwrap();
+        let ses = temp.path().join("board.ses");
+        let evidence = route_local_with_stop(
+            &jar,
+            &dsn,
+            &ses,
+            &RouteSettings {
+                max_passes: Some(100),
+                optimizer_enabled: None,
+                job_timeout_seconds: None,
+                poll_interval: Duration::from_secs(2),
+                overall_timeout: Duration::from_secs(900),
+            },
+            StopRule {
+                stale_passes,
+                min_improvement: 0.5,
+            },
+        )
+        .await
+        .unwrap();
+        let source = std::fs::read_to_string(&ses).unwrap();
+        let routes = crate::specctra_session::parse_session(&source).unwrap();
+        let wires = routes.tracks.iter().filter(|track| !track.fixed).count();
+        assert!(wires > 0, "SES carries no new wires");
+        let passes = evidence
+            .passes
+            .iter()
+            .map(|pass| format!("{}:{:.2}/{}", pass.pass, pass.score, pass.unrouted))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "MEASURE stale={stale_passes} state={} elapsed={:.1}s passes_run={} best_pass={:?} \
+             final_score={:?} final_unrouted={:?} stopped_early={} wires={wires} vias={} \
+             reason=\"{}\" passes=[{passes}]",
+            evidence.final_state,
+            evidence.elapsed_seconds,
+            evidence.passes.len(),
+            evidence.best_pass,
+            evidence.final_score,
+            evidence.final_unrouted,
+            evidence.stopped_early,
+            routes.vias.len(),
+            evidence.stop_reason,
         );
     }
 

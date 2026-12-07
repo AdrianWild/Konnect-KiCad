@@ -185,6 +185,79 @@ enum PlannedChange {
         pad_nets: BTreeMap<String, String>,
         preserve: PreservedBoardState,
     },
+    /// A placed footprint whose library footprint the schematic changed,
+    /// rebuilt in place (same KIID) from the new library footprint. Planned
+    /// only with `replace_changed_footprints`; otherwise the change is the
+    /// `footprint_id_changed` conflict. Position, rotation, side and lock come
+    /// from the board, everything the schematic owns from the schematic.
+    Replace {
+        kiid: String,
+        reference: String,
+        value: String,
+        old_footprint_id: String,
+        footprint_id: String,
+        symbol_path: String,
+        dnp: bool,
+        pad_nets: BTreeMap<String, String>,
+        preserve: PreservedBoardState,
+    },
+}
+
+/// The opt-in behaviours of one sync call. Both off is the original
+/// behaviour, byte for byte, including the plan revision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+struct SyncOptions {
+    /// Replace a placed footprint whose library id changed instead of
+    /// refusing with `footprint_id_changed`.
+    replace_changed_footprints: bool,
+    /// Move a pad to its new net even when routed copper uses the old or new
+    /// net, reporting the copper left attached instead of refusing with
+    /// `routed_pad_net_change`.
+    allow_routed_pad_net_change: bool,
+}
+
+/// One pad that moves to another net while routed copper uses the old or the
+/// new net, planned because the caller allowed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct RoutedPadNetChange {
+    reference: String,
+    pad: String,
+    old_net: String,
+    new_net: String,
+    /// Tracks, arcs and vias of the old net that touch this pad's copper on
+    /// the live board. Filled in from KiCad after planning; nothing in it is
+    /// deleted or changed by the sync.
+    attached_copper: Vec<AttachedCopper>,
+    /// The live footprint the pad belongs to.
+    #[serde(skip)]
+    footprint_kiid: String,
+}
+
+/// One routed copper item that touches a pad whose net changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AttachedCopper {
+    /// `track`, `arc` or `via`.
+    kind: &'static str,
+    id: String,
+    /// The copper layer of a track or arc; `None` for a via.
+    layer: Option<String>,
+}
+
+/// A routed copper item of the live board, kept for the attached-copper
+/// report. Coordinates are board millimetres.
+#[derive(Debug, Clone, PartialEq)]
+struct RoutedCopper {
+    kind: &'static str,
+    id: String,
+    net: String,
+    /// The copper layer of a track or arc; `None` for a via.
+    layer: Option<i32>,
+    /// The points that can touch a pad: a track's or arc's two ends, a via's
+    /// centre.
+    ends: Vec<(f64, f64)>,
+    /// How far from `ends` the item's own copper reaches: half the track
+    /// width, or the via's radius.
+    reach: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -217,6 +290,18 @@ struct SyncPlan {
     /// Not part of the plan's identity: `sync_response` reports it.
     #[serde(skip)]
     staging: Option<StagingEvidence>,
+    /// The options the plan was made with; they decide which extra report
+    /// keys `sync_response` writes.
+    #[serde(skip)]
+    options: SyncOptions,
+    /// Routed pads whose net changes, planned under
+    /// `allow_routed_pad_net_change`. Empty whenever the plan conflicts.
+    #[serde(skip)]
+    routed_pad_changes: Vec<RoutedPadNetChange>,
+    /// The live board has zones. KiCad 10's zone message carries no net, so
+    /// zone copper is never in an attached-copper report.
+    #[serde(skip)]
+    zones_on_board: bool,
 }
 
 /// What added footprints were staged beside (#688).
@@ -276,11 +361,21 @@ struct LiveSnapshot {
     items: BTreeMap<String, prost_types::Any>,
     net_codes: BTreeMap<String, i32>,
     document: konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
+    /// Footprint KIID to pad number to the KIIDs of the pads with that number.
+    pad_ids: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// Every track, arc and via that carries a net.
+    routed_copper: Vec<RoutedCopper>,
+    /// Whether KiCad listed any zone.
+    zones_on_board: bool,
 }
 
 #[derive(Debug)]
 struct PreparedFootprint {
+    /// Every pad. A custom-shape pad is here with shape `custom` and its
+    /// anchor's size; its primitives are in `custom_pads`.
     pads: Vec<konnect_ipc::IpcPadDefinition>,
+    /// Index into `pads` to the custom shape of that pad.
+    custom_pads: BTreeMap<usize, CustomPad>,
     graphics: Vec<konnect_ipc::IpcGraphicDefinition>,
     fields: konnect_ipc::IpcFieldPlacement,
     /// The library's `(attr …)`: mounting style and exclusion flags.
@@ -301,6 +396,14 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     let board = crate::tools::get_path(args, "board")?;
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let expected_revision = args["expected_plan_revision"].as_str().map(str::to_string);
+    let options = SyncOptions {
+        replace_changed_footprints: args["replace_changed_footprints"]
+            .as_bool()
+            .unwrap_or(false),
+        allow_routed_pad_net_change: args["allow_routed_pad_net_change"]
+            .as_bool()
+            .unwrap_or(false),
+    };
     if !dry_run && expected_revision.is_none() {
         return Ok(CallToolResult::error_kind(
             crate::mcp::error::ToolErrorKind::InvalidArgument {
@@ -376,8 +479,9 @@ pub(crate) async fn handle_update_pcb_from_schematic(
         what,
         move |client| {
             let snapshot = snapshot_board(client, &ipc_board)?;
-            let mut plan = plan_sync(&netlist_source, &design, &snapshot.state);
+            let mut plan = plan_sync_with(&netlist_source, &design, &snapshot.state, options);
             plan.staging = Some(snapshot.staging.clone());
+            plan.zones_on_board = snapshot.zones_on_board;
             let (prepared, unprepared) = prepare_additions(&library_board, &plan);
             // Everything that would fail the apply is found here, so `ready`
             // means ready: each footprint that cannot be prepared, named with
@@ -394,6 +498,9 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             }
             restage_additions(&mut plan, &prepared, snapshot.state.bounds);
             refresh_revision_with_staging(&mut plan);
+            // Read from the board as it is before anything changes, so the
+            // dry run and the apply report the same copper.
+            report_attached_copper(client, &snapshot, &mut plan)?;
 
             if dry_run || plan.status == PlanStatus::Conflict {
                 let status = match plan.status {
@@ -413,6 +520,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                     None,
                 ));
                 plan.changes.clear();
+                plan.routed_pad_changes.clear();
                 return Ok(sync_response(&plan, "conflict", hierarchy.len(), false));
             }
             if plan.status == PlanStatus::Noop {
@@ -486,7 +594,7 @@ fn sync_response(
     hierarchy_files: usize,
     applied: bool,
 ) -> CallToolResult {
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "status": status,
         "plan_revision": plan.plan_revision,
         "coverage": {
@@ -515,7 +623,41 @@ fn sync_response(
         "staging": plan.staging.as_ref().map(StagingEvidence::json),
         "undo": if applied { Some("Ctrl-Z reverses the whole schematic-to-PCB update.") } else { None }
     });
+    // The opt-in reports appear only when their option was passed, so a
+    // default call's reply keeps exactly the keys it always had.
+    if plan.options.replace_changed_footprints {
+        value["replaced_footprints"] = replaced_footprints(plan);
+    }
+    if plan.options.allow_routed_pad_net_change {
+        value["routed_pad_net_changes"] = serde_json::json!(plan.routed_pad_changes);
+        value["zones_not_inspected"] = serde_json::json!(plan.zones_on_board);
+    }
     CallToolResult::json(&value)
+}
+
+/// Each planned replacement with its old and new library footprint and the
+/// board pose it keeps.
+fn replaced_footprints(plan: &SyncPlan) -> serde_json::Value {
+    plan.changes
+        .iter()
+        .filter_map(|change| match change {
+            PlannedChange::Replace {
+                kiid,
+                reference,
+                old_footprint_id,
+                footprint_id,
+                preserve,
+                ..
+            } => Some(serde_json::json!({
+                "reference": reference,
+                "kiid": kiid,
+                "old_footprint_id": old_footprint_id,
+                "new_footprint_id": footprint_id,
+                "kept": preserve,
+            })),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A refusal before any plan exists: the saved hierarchy, the netlist export
@@ -545,8 +687,20 @@ fn conflict_result(message: String) -> CallToolResult {
     }
 }
 
+/// [`plan_sync_with`] with both opt-in behaviours off.
+#[cfg(test)]
 fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) -> SyncPlan {
+    plan_sync_with(netlist_source, design, board, SyncOptions::default())
+}
+
+fn plan_sync_with(
+    netlist_source: &str,
+    design: &ExportedDesign,
+    board: &BoardState,
+    options: SyncOptions,
+) -> SyncPlan {
     let mut diagnostics = Vec::new();
+    let mut routed_pad_changes = Vec::new();
     let mut counts = SyncCounts::default();
     let mut changes = Vec::new();
     let mut board_by_path = HashMap::new();
@@ -792,7 +946,8 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
                 continue;
             }
         }
-        if footprint.footprint_id != component.footprint_id {
+        let replacing = footprint.footprint_id != component.footprint_id;
+        if replacing && !options.replace_changed_footprints {
             diagnostics.push(conflict(
                 "footprint_id_changed",
                 format!(
@@ -805,9 +960,10 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
         }
         // A pad the schematic connects and the live footprint lacks used to
         // reach `apply_footprint_fields` and fail the apply, after a dry run
-        // that said `ready` (#657).
+        // that said `ready` (#657). A replacement gets new pads, so its check
+        // is against the new library footprint, in `additions_missing_pads`.
         let missing = missing_pads(&component.pad_nets, &footprint.pad_numbers);
-        if !missing.is_empty() {
+        if !replacing && !missing.is_empty() {
             diagnostics.push(pad_missing_conflict(
                 &component.reference,
                 &footprint.footprint_id,
@@ -836,7 +992,19 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
             if old_net == new_net {
                 continue;
             }
-            if board.routed_nets.contains_key(old_net) || board.routed_nets.contains_key(new_net) {
+            let routed =
+                board.routed_nets.contains_key(old_net) || board.routed_nets.contains_key(new_net);
+            if routed && options.allow_routed_pad_net_change {
+                routed_pad_changes.push(RoutedPadNetChange {
+                    reference: component.reference.clone(),
+                    pad: number.clone(),
+                    old_net: old_net.to_string(),
+                    new_net: new_net.to_string(),
+                    attached_copper: Vec::new(),
+                    footprint_kiid: footprint.kiid.clone(),
+                });
+                changed_pads += 1;
+            } else if routed {
                 diagnostics.push(conflict(
                     "routed_pad_net_change",
                     format!(
@@ -855,7 +1023,26 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
             || footprint.symbol_path.as_deref() != Some(component.symbol_path.as_str())
             || footprint.dnp != component.dnp
             || changed_pads > 0;
-        if needs_update {
+        if replacing {
+            changes.push(PlannedChange::Replace {
+                kiid: footprint.kiid.clone(),
+                reference: component.reference.clone(),
+                value: component.value.clone(),
+                old_footprint_id: footprint.footprint_id.clone(),
+                footprint_id: component.footprint_id.clone(),
+                symbol_path: component.symbol_path.clone(),
+                dnp: component.dnp,
+                pad_nets: component.pad_nets.clone(),
+                preserve: PreservedBoardState {
+                    position: footprint.position,
+                    rotation: footprint.rotation,
+                    layer: footprint.layer.clone(),
+                    locked: footprint.locked,
+                },
+            });
+            counts.updated.planned += 1;
+            counts.pads_reassigned.planned += changed_pads;
+        } else if needs_update {
             changes.push(PlannedChange::Update {
                 kiid: footprint.kiid.clone(),
                 reference: component.reference.clone(),
@@ -879,6 +1066,7 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
     counts.conflicts.planned = diagnostics.len();
     if !diagnostics.is_empty() {
         changes.clear();
+        routed_pad_changes.clear();
         counts.added.planned = 0;
         counts.updated.planned = 0;
         counts.pads_reassigned.planned = 0;
@@ -890,7 +1078,15 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
     } else {
         PlanStatus::Ready
     };
-    let plan_revision = plan_revision(netlist_source, board);
+    let mut plan_revision = plan_revision(netlist_source, board);
+    if options != SyncOptions::default() {
+        // A plan made with an option is a different plan: its revision must
+        // not apply to a call without it. Both off keeps the old revision.
+        let mut hasher = Sha256::new();
+        hasher.update(plan_revision.as_bytes());
+        hasher.update(serde_json::to_vec(&options).expect("options serialize"));
+        plan_revision = format!("{:x}", hasher.finalize());
+    }
     SyncPlan {
         status,
         plan_revision,
@@ -900,6 +1096,9 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
         unassigned,
         // Set by the handler from the snapshot this plan was made against.
         staging: None,
+        options,
+        routed_pad_changes,
+        zones_on_board: false,
     }
 }
 
@@ -1326,6 +1525,19 @@ struct FootprintShape {
     attributes: AttributeSet,
     /// Sorted, so the comparison does not depend on the order KiCad lists them.
     model_files: Vec<String>,
+    /// Pads whose copper is a custom shape with at least one primitive. A
+    /// KiCad that dropped the primitives would leave only the small anchor.
+    custom_pads: usize,
+}
+
+/// Whether a pad's copper is a custom shape that carries its primitives.
+fn is_custom_pad_with_primitives(pad: &konnect_ipc::gen::kiapi::board::types::Pad) -> bool {
+    use konnect_ipc::gen::kiapi::board::types::PadStackShape;
+    pad.pad_stack.as_ref().is_some_and(|stack| {
+        stack.copper_layers.iter().any(|layer| {
+            layer.shape == PadStackShape::PssCustom as i32 && !layer.custom_shapes.is_empty()
+        })
+    })
 }
 
 /// Every instance attribute KiCad reports for a footprint, named by the
@@ -1411,7 +1623,14 @@ fn footprint_shapes<'a>(
         };
         for child in &definition.items {
             match konnect_ipc::builders::any_type_name(child) {
-                "kiapi.board.types.Pad" => shape.pads += 1,
+                "kiapi.board.types.Pad" => {
+                    shape.pads += 1;
+                    if kiapi::board::types::Pad::decode(child.value.as_slice())
+                        .is_ok_and(|pad| is_custom_pad_with_primitives(&pad))
+                    {
+                        shape.custom_pads += 1;
+                    }
+                }
                 "kiapi.board.types.BoardGraphicShape" | "kiapi.board.types.BoardText" => {
                     shape.drawings += 1
                 }
@@ -1491,6 +1710,12 @@ fn verify_board_matches_what_was_sent(
                 "{reference}: sent attributes [{}], board now has [{}]",
                 want.attributes.listed(),
                 got.attributes.listed()
+            ));
+        }
+        if got.custom_pads != want.custom_pads {
+            suspicious.push(format!(
+                "{reference}: sent {} custom-shape pads with their primitives, board now has {}",
+                want.custom_pads, got.custom_pads
             ));
         }
         if got.model_files != want.model_files {
@@ -1724,11 +1949,13 @@ fn snapshot_board(client: &konnect_ipc::KiCadIpcClient, board: &Path) -> Result<
     let footprint_items = client.get_items_in(document.clone(), ObjectType::KotPcbFootprint)?;
     let mut footprints = Vec::new();
     let mut items = BTreeMap::new();
+    let mut pad_ids = BTreeMap::new();
     for item in footprint_items {
         let instance = kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
             .context("KiCad returned an invalid footprint item")?;
         let footprint = board_footprint_from_instance(&instance)?;
         let kiid = footprint.kiid.clone();
+        pad_ids.insert(kiid.clone(), pad_ids_by_number(&instance));
         footprints.push(footprint);
         items.insert(kiid, item);
     }
@@ -1739,25 +1966,29 @@ fn snapshot_board(client: &konnect_ipc::KiCadIpcClient, board: &Path) -> Result<
         .map(|net| (net.name.clone(), net.netcode))
         .collect::<BTreeMap<_, _>>();
     let mut routed_nets = BTreeMap::new();
+    let mut routed_copper = Vec::new();
     for item in client.get_items_in(document.clone(), ObjectType::KotPcbTrace)? {
         if let Ok(track) = kiapi::board::types::Track::decode(item.value.as_slice()) {
             record_routed_net(&mut routed_nets, track.net.as_ref());
+            routed_copper.extend(RoutedCopper::of_track(&track));
         }
     }
     for item in client.get_items_in(document.clone(), ObjectType::KotPcbArc)? {
         if let Ok(arc) = kiapi::board::types::Arc::decode(item.value.as_slice()) {
             record_routed_net(&mut routed_nets, arc.net.as_ref());
+            routed_copper.extend(RoutedCopper::of_arc(&arc));
         }
     }
     for item in client.get_items_in(document.clone(), ObjectType::KotPcbVia)? {
         if let Ok(via) = kiapi::board::types::Via::decode(item.value.as_slice()) {
             record_routed_net(&mut routed_nets, via.net.as_ref());
+            routed_copper.extend(RoutedCopper::of_via(&via));
         }
     }
-    if !client
+    let zones_on_board = !client
         .get_items_in(document.clone(), ObjectType::KotPcbZone)?
-        .is_empty()
-    {
+        .is_empty();
+    if zones_on_board {
         // KiCad 10's Zone protobuf does not expose the zone net. A pad-net
         // reassignment on a zoned board therefore fails closed.
         for net in net_codes.keys() {
@@ -1789,7 +2020,269 @@ fn snapshot_board(client: &konnect_ipc::KiCadIpcClient, board: &Path) -> Result<
         items,
         net_codes,
         document,
+        pad_ids,
+        routed_copper,
+        zones_on_board,
     })
+}
+
+/// Pad number to the KIIDs of the footprint's pads with that number.
+fn pad_ids_by_number(
+    footprint: &konnect_ipc::gen::kiapi::board::types::FootprintInstance,
+) -> BTreeMap<String, Vec<String>> {
+    let mut ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Some(definition) = footprint.definition.as_ref() else {
+        return ids;
+    };
+    for child in &definition.items {
+        if !konnect_ipc::builders::any_is(child, "kiapi.board.types.Pad") {
+            continue;
+        }
+        let Ok(pad) = konnect_ipc::gen::kiapi::board::types::Pad::decode(child.value.as_slice())
+        else {
+            continue;
+        };
+        if let Some(id) = pad.id.filter(|id| !id.value.is_empty()) {
+            ids.entry(pad.number).or_default().push(id.value);
+        }
+    }
+    ids
+}
+
+impl RoutedCopper {
+    fn net_name(net: Option<&konnect_ipc::gen::kiapi::board::types::Net>) -> Option<String> {
+        net.map(|net| net.name.clone())
+            .filter(|name| !name.is_empty())
+    }
+
+    fn point(vector: Option<&konnect_ipc::gen::kiapi::common::types::Vector2>) -> (f64, f64) {
+        vector
+            .map(|point| {
+                (
+                    konnect_ipc::builders::nm_to_mm(point.x_nm),
+                    konnect_ipc::builders::nm_to_mm(point.y_nm),
+                )
+            })
+            .unwrap_or((0.0, 0.0))
+    }
+
+    fn half_width(width: Option<&konnect_ipc::gen::kiapi::common::types::Distance>) -> f64 {
+        width
+            .map(|width| konnect_ipc::builders::nm_to_mm(width.value_nm) / 2.0)
+            .unwrap_or(0.0)
+    }
+
+    fn of_track(track: &konnect_ipc::gen::kiapi::board::types::Track) -> Option<Self> {
+        Some(Self {
+            kind: "track",
+            id: track.id.as_ref()?.value.clone(),
+            net: Self::net_name(track.net.as_ref())?,
+            layer: Some(track.layer),
+            ends: vec![
+                Self::point(track.start.as_ref()),
+                Self::point(track.end.as_ref()),
+            ],
+            reach: Self::half_width(track.width.as_ref()),
+        })
+    }
+
+    fn of_arc(arc: &konnect_ipc::gen::kiapi::board::types::Arc) -> Option<Self> {
+        Some(Self {
+            kind: "arc",
+            id: arc.id.as_ref()?.value.clone(),
+            net: Self::net_name(arc.net.as_ref())?,
+            layer: Some(arc.layer),
+            ends: vec![
+                Self::point(arc.start.as_ref()),
+                Self::point(arc.end.as_ref()),
+            ],
+            reach: Self::half_width(arc.width.as_ref()),
+        })
+    }
+
+    fn of_via(via: &konnect_ipc::gen::kiapi::board::types::Via) -> Option<Self> {
+        let diameter = via
+            .pad_stack
+            .as_ref()
+            .and_then(|stack| stack.copper_layers.first())
+            .and_then(|layer| layer.size.as_ref())
+            .map(|size| konnect_ipc::builders::nm_to_mm(size.x_nm))
+            .unwrap_or(0.0);
+        Some(Self {
+            kind: "via",
+            id: via.id.as_ref()?.value.clone(),
+            net: Self::net_name(via.net.as_ref())?,
+            layer: None,
+            ends: vec![Self::point(via.position.as_ref())],
+            reach: diameter / 2.0,
+        })
+    }
+}
+
+/// Fill each allowed routed pad change with the copper of its old net that
+/// touches the pad on the live board. Pad outlines come from KiCad
+/// (`GetPadShapeAsPolygon`), so a custom or rotated pad is judged by its real
+/// copper. Nothing is deleted or changed; the report is for the caller.
+fn report_attached_copper(
+    client: &konnect_ipc::KiCadIpcClient,
+    snapshot: &LiveSnapshot,
+    plan: &mut SyncPlan,
+) -> Result<()> {
+    use konnect_ipc::gen::kiapi::board::types::BoardLayer;
+
+    if plan.routed_pad_changes.is_empty() {
+        return Ok(());
+    }
+    let old_nets = plan
+        .routed_pad_changes
+        .iter()
+        .map(|change| change.old_net.as_str())
+        .filter(|net| !net.is_empty())
+        .collect::<BTreeSet<_>>();
+    let candidates = snapshot
+        .routed_copper
+        .iter()
+        .filter(|copper| old_nets.contains(copper.net.as_str()))
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut layers = candidates
+        .iter()
+        .filter_map(|copper| copper.layer)
+        .collect::<BTreeSet<_>>();
+    if candidates.iter().any(|copper| copper.layer.is_none()) {
+        // A through via meets a pad on an outer layer.
+        layers.insert(BoardLayer::BlFCu as i32);
+        layers.insert(BoardLayer::BlBCu as i32);
+    }
+    let pad_ids = plan
+        .routed_pad_changes
+        .iter()
+        .flat_map(|change| pad_ids_of(snapshot, change))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if pad_ids.is_empty() {
+        return Ok(());
+    }
+    let mut outlines = BTreeMap::new();
+    for layer in layers {
+        let Ok(board_layer) = BoardLayer::try_from(layer) else {
+            continue;
+        };
+        let polygons =
+            client.get_pad_polygons_in(snapshot.document.clone(), &pad_ids, board_layer)?;
+        outlines.insert(layer, polygons);
+    }
+    for change in &mut plan.routed_pad_changes {
+        let ids = pad_ids_of(snapshot, change);
+        let copper = candidates
+            .iter()
+            .copied()
+            .filter(|copper| copper.net == change.old_net);
+        change.attached_copper = copper_touching_pads(&ids, &outlines, copper);
+    }
+    Ok(())
+}
+
+fn pad_ids_of(snapshot: &LiveSnapshot, change: &RoutedPadNetChange) -> Vec<String> {
+    snapshot
+        .pad_ids
+        .get(&change.footprint_kiid)
+        .and_then(|pads| pads.get(&change.pad))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Copper layer to pad KIID to the pad's outline on that layer, board mm.
+type PadOutlines = BTreeMap<i32, std::collections::HashMap<String, Vec<(f64, f64)>>>;
+
+/// The copper among `copper` that touches any pad in `pad_ids`: a track or arc
+/// whose end lies on the pad's outline on its own layer, or a via whose
+/// centre lies on the pad's outline on any layer, each widened by the item's
+/// own half width or radius.
+fn copper_touching_pads<'a>(
+    pad_ids: &[String],
+    outlines: &PadOutlines,
+    copper: impl Iterator<Item = &'a RoutedCopper>,
+) -> Vec<AttachedCopper> {
+    let touches = |layer: i32, point: (f64, f64), reach: f64| {
+        outlines.get(&layer).is_some_and(|polygons| {
+            pad_ids.iter().any(|id| {
+                polygons
+                    .get(id)
+                    .is_some_and(|outline| point_reaches_polygon(point, reach, outline))
+            })
+        })
+    };
+    let mut attached = Vec::new();
+    for item in copper {
+        let touching = match item.layer {
+            Some(layer) => item
+                .ends
+                .iter()
+                .any(|point| touches(layer, *point, item.reach)),
+            None => outlines.keys().any(|layer| {
+                item.ends
+                    .iter()
+                    .any(|point| touches(*layer, *point, item.reach))
+            }),
+        };
+        if touching {
+            attached.push(AttachedCopper {
+                kind: item.kind,
+                id: item.id.clone(),
+                layer: item.layer.map(copper_layer_name),
+            });
+        }
+    }
+    attached
+}
+
+/// A copper layer's KiCad name (`F.Cu`, `In1.Cu`, …).
+fn copper_layer_name(layer: i32) -> String {
+    konnect_ipc::gen::kiapi::board::types::BoardLayer::try_from(layer)
+        .ok()
+        .and_then(konnect_ipc::builders::layer_name)
+        .map(str::to_string)
+        .unwrap_or_else(|| board_layer_name(layer))
+}
+
+/// Whether `point` is inside the closed `outline`, or within `reach` of it.
+fn point_reaches_polygon(point: (f64, f64), reach: f64, outline: &[(f64, f64)]) -> bool {
+    if outline.len() < 3 {
+        return false;
+    }
+    // A thousandth of a millimetre absorbs the nanometre rounding of the
+    // outline KiCad returns.
+    let reach = reach + 0.001;
+    let mut inside = false;
+    let mut nearest = f64::INFINITY;
+    for index in 0..outline.len() {
+        let a = outline[index];
+        let b = outline[(index + 1) % outline.len()];
+        if (a.1 > point.1) != (b.1 > point.1) {
+            let crossing = a.0 + (point.1 - a.1) * (b.0 - a.0) / (b.1 - a.1);
+            if point.0 < crossing {
+                inside = !inside;
+            }
+        }
+        nearest = nearest.min(distance_to_segment(point, a, b));
+    }
+    inside || nearest <= reach
+}
+
+fn distance_to_segment(point: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length_squared = dx * dx + dy * dy;
+    let t = if length_squared == 0.0 {
+        0.0
+    } else {
+        (((point.0 - a.0) * dx + (point.1 - a.1) * dy) / length_squared).clamp(0.0, 1.0)
+    };
+    let (x, y) = (a.0 + t * dx, a.1 + t * dy);
+    ((point.0 - x).powi(2) + (point.1 - y).powi(2)).sqrt()
 }
 
 /// Convert one live KiCad footprint into the planner's board-side view.
@@ -1992,21 +2485,23 @@ fn prepare_footprint_source(
 ) -> std::result::Result<PreparedFootprint, (&'static str, String)> {
     let unsupported =
         |error: anyhow::Error| ("unsupported_library_footprint", format!("{error:#}"));
-    let pads = super::pcb_components::extract_pad_definitions(source).map_err(unsupported)?;
+    let root = konnect_sexp::parse_sexp(source)
+        .context("invalid footprint S-expression")
+        .map_err(unsupported)?;
+    let (pads, custom_pads) =
+        extract_pads_with_custom_shapes(source, &root).map_err(unsupported)?;
     let graphics =
         super::pcb_components::extract_graphic_definitions(source).map_err(unsupported)?;
     let fields = super::pcb_components::extract_field_placement(source);
     // Read with the same readers `update_footprints_from_library` uses, so a
     // footprint the sync places carries what a refresh would give it (#789).
-    let root = konnect_sexp::parse_sexp(source)
-        .context("invalid footprint S-expression")
-        .map_err(unsupported)?;
     let attributes = super::library_footprint::attributes(&root).map_err(unsupported)?;
     let description_and_keywords = super::library_footprint::description_and_keywords(&root);
     let models = super::library_footprint::models(&root).map_err(unsupported)?;
     let (width, height) = footprint_dimensions(&pads, &graphics);
     Ok(PreparedFootprint {
         pads,
+        custom_pads,
         graphics,
         fields,
         attributes,
@@ -2057,11 +2552,18 @@ fn prepare_additions(
     let mut prepared = BTreeMap::new();
     let mut unprepared: BTreeMap<String, UnpreparedFootprint> = BTreeMap::new();
     for change in &plan.changes {
-        let PlannedChange::Add {
+        // A replacement needs its new library footprint exactly as an
+        // addition does.
+        let (PlannedChange::Add {
             footprint_id,
             reference,
             ..
-        } = change
+        }
+        | PlannedChange::Replace {
+            footprint_id,
+            reference,
+            ..
+        }) = change
         else {
             continue;
         };
@@ -2101,12 +2603,18 @@ fn additions_missing_pads(
 ) -> Vec<SyncDiagnostic> {
     let mut diagnostics = Vec::new();
     for change in &plan.changes {
-        let PlannedChange::Add {
+        let (PlannedChange::Add {
             reference,
             footprint_id,
             pad_nets,
             ..
-        } = change
+        }
+        | PlannedChange::Replace {
+            reference,
+            footprint_id,
+            pad_nets,
+            ..
+        }) = change
         else {
             continue;
         };
@@ -2137,6 +2645,7 @@ fn refuse_plan(plan: &mut SyncPlan, diagnostics: Vec<SyncDiagnostic>) {
     plan.counts.conflicts.planned += diagnostics.len();
     plan.diagnostics.extend(diagnostics);
     plan.changes.clear();
+    plan.routed_pad_changes.clear();
 }
 
 fn footprint_dimensions(
@@ -2252,6 +2761,13 @@ fn build_added_footprint(
     )?;
     let mut footprint =
         konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(item.value.as_slice())?;
+    apply_custom_pads(
+        footprint
+            .definition
+            .as_mut()
+            .context("built footprint has no definition")?,
+        &part.custom_pads,
+    )?;
     apply_library_data(&mut footprint, part)?;
     apply_footprint_fields(
         &mut footprint,
@@ -2290,9 +2806,745 @@ fn build_mutation_items(
                     .with_context(|| format!("planned footprint {kiid} disappeared"))?;
                 updates.push(update_footprint_item(item, change, &snapshot.net_codes)?);
             }
+            PlannedChange::Replace {
+                kiid, footprint_id, ..
+            } => {
+                let item = snapshot
+                    .items
+                    .get(kiid)
+                    .with_context(|| format!("planned footprint {kiid} disappeared"))?;
+                let part = prepared
+                    .get(footprint_id)
+                    .with_context(|| format!("no prepared footprint for {footprint_id}"))?;
+                updates.push(build_replaced_footprint(
+                    item,
+                    change,
+                    part,
+                    &snapshot.net_codes,
+                )?);
+            }
         }
     }
     Ok((creates, updates))
+}
+
+// ─── Custom-shape pads ───────────────────────────────────────────────────────
+//
+// `build_footprint_item` has no way to carry a custom pad's primitives, which
+// is why such footprints used to be refused (#657). KiCad 10's API does take
+// them: `PadStackLayer.custom_shapes` is deserialized into the pad's
+// primitives, with `custom_anchor_shape` as the anchor. So the footprint is
+// built with the anchor in place of each custom pad, and the pad's copper
+// layer is then given its shape, anchor and primitives here.
+
+/// One custom-shape pad: its anchor and the primitives merged with it, in
+/// millimetres relative to the pad's position and unrotated, as the library
+/// file and KiCad both hold them.
+#[derive(Debug, Clone, PartialEq)]
+struct CustomPad {
+    anchor: konnect_ipc::gen::kiapi::board::types::PadStackShape,
+    primitives: Vec<PadPrimitive>,
+}
+
+/// One primitive of a custom pad, pad-local millimetres.
+#[derive(Debug, Clone, PartialEq)]
+enum PadPrimitive {
+    Line {
+        start: (f64, f64),
+        end: (f64, f64),
+        width: f64,
+    },
+    Arc {
+        start: (f64, f64),
+        mid: (f64, f64),
+        end: (f64, f64),
+        width: f64,
+    },
+    Circle {
+        center: (f64, f64),
+        radius: f64,
+        width: f64,
+        filled: bool,
+    },
+    Rect {
+        start: (f64, f64),
+        end: (f64, f64),
+        width: f64,
+        filled: bool,
+    },
+    Poly {
+        points: Vec<(f64, f64)>,
+        width: f64,
+        filled: bool,
+    },
+}
+
+impl PadPrimitive {
+    /// The primitive as it sits on a pad flipped to the back: KiCad's flip
+    /// mirrors a pad's primitives in its local Y. An arc keeps its sweep
+    /// direction by trading its ends, as a flipped footprint arc does.
+    fn mirrored(&self) -> Self {
+        let flip = |(x, y): (f64, f64)| (x, -y);
+        match self {
+            Self::Line { start, end, width } => Self::Line {
+                start: flip(*start),
+                end: flip(*end),
+                width: *width,
+            },
+            Self::Arc {
+                start,
+                mid,
+                end,
+                width,
+            } => Self::Arc {
+                start: flip(*end),
+                mid: flip(*mid),
+                end: flip(*start),
+                width: *width,
+            },
+            Self::Circle {
+                center,
+                radius,
+                width,
+                filled,
+            } => Self::Circle {
+                center: flip(*center),
+                radius: *radius,
+                width: *width,
+                filled: *filled,
+            },
+            Self::Rect {
+                start,
+                end,
+                width,
+                filled,
+            } => Self::Rect {
+                start: flip(*start),
+                end: flip(*end),
+                width: *width,
+                filled: *filled,
+            },
+            Self::Poly {
+                points,
+                width,
+                filled,
+            } => Self::Poly {
+                points: points.iter().copied().map(flip).collect(),
+                width: *width,
+                filled: *filled,
+            },
+        }
+    }
+
+    /// The `BoardGraphicShape` KiCad deserializes into a pad primitive. The
+    /// layer is not used for a primitive; the pad's layers decide.
+    fn to_shape(&self) -> konnect_ipc::gen::kiapi::board::types::BoardGraphicShape {
+        use konnect_ipc::builders;
+        const LAYER: &str = "F.Cu";
+        match self {
+            Self::Line { start, end, width } => {
+                builders::board_segment(LAYER, *width, start.0, start.1, end.0, end.1)
+            }
+            Self::Arc {
+                start,
+                mid,
+                end,
+                width,
+            } => builders::board_arc(LAYER, *width, start.0, start.1, mid.0, mid.1, end.0, end.1),
+            Self::Circle {
+                center,
+                radius,
+                width,
+                filled,
+            } => builders::board_circle(LAYER, *width, center.0, center.1, *radius, *filled),
+            Self::Rect {
+                start,
+                end,
+                width,
+                filled,
+            } => builders::board_rectangle(
+                LAYER,
+                *width,
+                start.0.min(end.0),
+                start.1.min(end.1),
+                start.0.max(end.0),
+                start.1.max(end.1),
+                *filled,
+            ),
+            Self::Poly {
+                points,
+                width,
+                filled,
+            } => builders::board_polygon(LAYER, *width, *filled, std::slice::from_ref(points)),
+        }
+    }
+}
+
+/// Read a `(pad … custom …)` node's anchor and primitives.
+///
+/// Refused, with what is missing named: a `(clearance convexhull)` pad,
+/// because no field of KiCad 10's `PadStack` or `Pad` message carries a custom
+/// pad's zone clearance mode (the `CustomPadShapeZoneFillStrategy` enum exists
+/// in the protocol but nothing uses it), so KiCad would silently give the pad
+/// its default, `outline`; a primitive other than a line, arc, circle,
+/// rectangle or polygon; and a polygon whose outline has arc segments.
+fn parse_custom_pad(pad: &SexpNode) -> Result<CustomPad> {
+    use konnect_ipc::gen::kiapi::board::types::PadStackShape;
+
+    let mut anchor = PadStackShape::PssRectangle;
+    if let Some(options) = pad.find("options") {
+        match options.find_str("clearance") {
+            None | Some("outline") => {}
+            Some("convexhull") => bail!(
+                "it asks for convex-hull zone clearance, which KiCad 10's API cannot \
+                 set (no PadStack or Pad field carries a custom pad's clearance mode)"
+            ),
+            Some(other) => bail!("unknown custom pad clearance '{other}'"),
+        }
+        anchor = match options.find_str("anchor") {
+            None | Some("rect") => PadStackShape::PssRectangle,
+            Some("circle") => PadStackShape::PssCircle,
+            Some(other) => bail!("custom pad anchor '{other}' is not rect or circle"),
+        };
+    }
+    let primitives = pad
+        .find("primitives")
+        .context("it has no primitives")?
+        .children()
+        .unwrap_or_default()
+        .iter()
+        .skip(1)
+        .map(parse_pad_primitive)
+        .collect::<Result<Vec<_>>>()?;
+    if primitives.is_empty() {
+        bail!("it has no primitives");
+    }
+    Ok(CustomPad { anchor, primitives })
+}
+
+fn parse_pad_primitive(node: &SexpNode) -> Result<PadPrimitive> {
+    let kind = node
+        .head()
+        .context("custom pad primitives contain a bare atom")?;
+    let point = |tag: &str| -> Result<(f64, f64)> {
+        let at = node
+            .find(tag)
+            .with_context(|| format!("{kind} primitive is missing ({tag} …)"))?;
+        Ok((
+            at.get_f64(1)
+                .with_context(|| format!("{kind} primitive has an invalid {tag} X"))?,
+            at.get_f64(2)
+                .with_context(|| format!("{kind} primitive has an invalid {tag} Y"))?,
+        ))
+    };
+    // Modern `(stroke (width w))` or legacy `(width w)`; a primitive with
+    // neither is drawn with no outline, as KiCad reads it.
+    let width = node
+        .find("stroke")
+        .and_then(|stroke| stroke.find_f64("width"))
+        .or_else(|| node.find_f64("width"))
+        .unwrap_or(0.0);
+    // A closed primitive with no `(fill …)` predates the flag; KiCad fills a
+    // pad polygon, and a zero-width circle or rectangle would otherwise be no
+    // copper at all.
+    let filled = |default: bool| -> Result<bool> {
+        match node.find_str("fill") {
+            None => Ok(default),
+            Some("yes" | "solid") => Ok(true),
+            Some("no" | "none") => Ok(false),
+            Some(other) => bail!("{kind} primitive has an unknown fill '{other}'"),
+        }
+    };
+    Ok(match kind {
+        "gr_line" => PadPrimitive::Line {
+            start: point("start")?,
+            end: point("end")?,
+            width,
+        },
+        "gr_arc" => PadPrimitive::Arc {
+            start: point("start")?,
+            mid: point("mid")?,
+            end: point("end")?,
+            width,
+        },
+        "gr_circle" => {
+            let center = point("center")?;
+            let end = point("end")?;
+            PadPrimitive::Circle {
+                center,
+                radius: ((end.0 - center.0).powi(2) + (end.1 - center.1).powi(2)).sqrt(),
+                width,
+                filled: filled(width == 0.0)?,
+            }
+        }
+        "gr_rect" => PadPrimitive::Rect {
+            start: point("start")?,
+            end: point("end")?,
+            width,
+            filled: filled(width == 0.0)?,
+        },
+        "gr_poly" => {
+            let pts = node.find("pts").context("gr_poly primitive has no pts")?;
+            let mut points = Vec::new();
+            for vertex in pts.children().unwrap_or_default().iter().skip(1) {
+                match vertex.head() {
+                    Some("xy") => points.push((
+                        vertex
+                            .get_f64(1)
+                            .context("gr_poly primitive has an invalid X")?,
+                        vertex
+                            .get_f64(2)
+                            .context("gr_poly primitive has an invalid Y")?,
+                    )),
+                    Some(other) => {
+                        bail!(
+                            "gr_poly primitives with '{other}' outline segments are not supported"
+                        )
+                    }
+                    None => bail!("gr_poly primitive has a bare atom in its outline"),
+                }
+            }
+            if points.len() < 3 {
+                bail!("gr_poly primitive has fewer than 3 points");
+            }
+            PadPrimitive::Poly {
+                points,
+                width,
+                filled: filled(true)?,
+            }
+        }
+        other => bail!("custom pad primitive '{other}' is not supported"),
+    })
+}
+
+/// A footprint's pads as the typed placement path reads them, with every
+/// custom-shape pad kept: it is read as its anchor, and its anchor and
+/// primitives are returned beside the pads, keyed by the pad's index.
+///
+/// `extract_pad_definitions` refuses a custom pad outright, so each custom
+/// pad's shape token is swapped for `rect` in a copy of the text before it is
+/// read; the anchor's size, position, layers and drill are read as for any
+/// pad. The shape is set back to `custom` on the result.
+fn extract_pads_with_custom_shapes(
+    source: &str,
+    root: &SexpNode,
+) -> Result<(
+    Vec<konnect_ipc::IpcPadDefinition>,
+    BTreeMap<usize, CustomPad>,
+)> {
+    let nodes = root.find_all("pad");
+    let mut custom = BTreeMap::new();
+    for (index, pad) in nodes.iter().enumerate() {
+        if pad.get(3).and_then(SexpNode::as_str) != Some("custom") {
+            continue;
+        }
+        let number = pad.get(1).and_then(SexpNode::as_str).unwrap_or("");
+        let shape = parse_custom_pad(pad)
+            .with_context(|| format!("custom-shape pad '{number}' cannot be placed"))?;
+        custom.insert(index, shape);
+    }
+    if custom.is_empty() {
+        return Ok((
+            super::pcb_components::extract_pad_definitions(source)?,
+            custom,
+        ));
+    }
+    let starts = konnect_sexp::writer::find_block_starts(source, "pad");
+    if starts.len() != nodes.len() {
+        bail!(
+            "the footprint text has {} pad blocks but {} pads; its custom-shape pads \
+             cannot be located",
+            starts.len(),
+            nodes.len()
+        );
+    }
+    let mut anchored = source.to_string();
+    for index in custom.keys().rev() {
+        let start = starts[*index];
+        let header_end = start + pad_header_length(&source[start..]);
+        let at = source[start..header_end]
+            .rfind("custom")
+            .context("a custom-shape pad's shape could not be located in the footprint text")?;
+        anchored.replace_range(start + at..start + at + "custom".len(), "rect");
+    }
+    let mut pads = super::pcb_components::extract_pad_definitions(&anchored)?;
+    if pads.len() != nodes.len() {
+        bail!("reading the custom-shape pads' anchors changed the pad count");
+    }
+    for index in custom.keys() {
+        pads[*index].shape = "custom".to_string();
+    }
+    Ok((pads, custom))
+}
+
+/// Bytes of `(pad "1" smd custom` up to its first nested list, skipping
+/// quoted text so a pad number cannot end it early.
+fn pad_header_length(block: &str) -> usize {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in block.bytes().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if in_string {
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b'(' || byte == b')' {
+            return offset;
+        }
+    }
+    block.len()
+}
+
+/// Give each custom pad of a built footprint definition its shape, anchor and
+/// primitives. Pads are matched by position: `build_footprint_item` emits
+/// one `Pad` child per pad definition, in order.
+fn apply_custom_pads(
+    definition: &mut konnect_ipc::gen::kiapi::board::types::Footprint,
+    custom: &BTreeMap<usize, CustomPad>,
+) -> Result<()> {
+    use konnect_ipc::gen::kiapi::board::types::{Pad, PadStackShape};
+
+    if custom.is_empty() {
+        return Ok(());
+    }
+    let mut index = 0usize;
+    let mut applied = 0usize;
+    for child in &mut definition.items {
+        if !konnect_ipc::builders::any_is(child, "kiapi.board.types.Pad") {
+            continue;
+        }
+        if let Some(shape) = custom.get(&index) {
+            let mut pad = Pad::decode(child.value.as_slice())
+                .context("the built footprint has a pad Konnect cannot read")?;
+            let copper = pad
+                .pad_stack
+                .as_mut()
+                .and_then(|stack| stack.copper_layers.first_mut())
+                .context("the built custom pad has no copper layer")?;
+            copper.shape = PadStackShape::PssCustom as i32;
+            copper.custom_anchor_shape = shape.anchor as i32;
+            copper.custom_shapes = shape
+                .primitives
+                .iter()
+                .map(PadPrimitive::to_shape)
+                .collect();
+            *child = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+            applied += 1;
+        }
+        index += 1;
+    }
+    if applied != custom.len() {
+        bail!(
+            "the built footprint has {index} pads, so {} of its custom-shape pads could not be found",
+            custom.len() - applied
+        );
+    }
+    Ok(())
+}
+
+// ─── Replacing a footprint whose library id changed ─────────────────────────
+
+/// The live footprint rebuilt from its new library footprint, sent through
+/// `UpdateItems` so it keeps its KIID and stays in the same undoable commit.
+///
+/// Kept from the board: position, rotation, side, lock state, KIID, the
+/// Reference, Value, Datasheet and Description field placement, and every
+/// other field the footprint carries. From the library: pads, drawings,
+/// attributes, description, keywords and 3D models. From the schematic:
+/// reference, value, symbol path, DNP and pad nets. On the back, the library
+/// geometry is mirrored the way `update_footprints_from_library` mirrors it.
+fn build_replaced_footprint(
+    item: &prost_types::Any,
+    change: &PlannedChange,
+    part: &PreparedFootprint,
+    net_codes: &BTreeMap<String, i32>,
+) -> Result<prost_types::Any> {
+    use konnect_ipc::gen::kiapi;
+
+    let PlannedChange::Replace {
+        kiid,
+        reference,
+        value,
+        footprint_id,
+        symbol_path,
+        dnp,
+        pad_nets,
+        ..
+    } = change
+    else {
+        bail!("only a planned replacement rebuilds a footprint from a new library footprint");
+    };
+    let current = kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
+        .context("KiCad returned an invalid footprint item")?;
+    if current.id.as_ref().map(|id| id.value.as_str()) != Some(kiid.as_str()) {
+        bail!("planned footprint {kiid} no longer matches the live board item");
+    }
+    let current_definition = current
+        .definition
+        .as_ref()
+        .context("board footprint has no library definition")?;
+    let position = current.position.unwrap_or_default();
+    let rotation = current
+        .orientation
+        .as_ref()
+        .map(|angle| angle.value_degrees)
+        .unwrap_or(0.0);
+    let back = current.layer == kiapi::board::types::BoardLayer::BlBCu as i32;
+    let (pads, graphics, custom) = if back {
+        (
+            part.pads
+                .iter()
+                .map(mirror_pad_to_back)
+                .collect::<Result<Vec<_>>>()?,
+            part.graphics
+                .iter()
+                .map(mirror_graphic_to_back)
+                .collect::<Result<Vec<_>>>()?,
+            part.custom_pads
+                .iter()
+                .map(|(index, pad)| {
+                    (
+                        *index,
+                        CustomPad {
+                            anchor: pad.anchor,
+                            primitives: pad.primitives.iter().map(PadPrimitive::mirrored).collect(),
+                        },
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        (
+            part.pads.clone(),
+            part.graphics.clone(),
+            part.custom_pads.clone(),
+        )
+    };
+    let built = konnect_ipc::KiCadIpcClient::build_footprint_item(
+        footprint_id,
+        reference,
+        value,
+        &pads,
+        &graphics,
+        &part.fields,
+        konnect_ipc::builders::nm_to_mm(position.x_nm),
+        konnect_ipc::builders::nm_to_mm(position.y_nm),
+        rotation,
+        if back { "B.Cu" } else { "F.Cu" },
+    )?;
+    let mut definition = kiapi::board::types::FootprintInstance::decode(built.value.as_slice())
+        .context("typed footprint builder returned an invalid item")?
+        .definition
+        .context("typed footprint builder returned no definition")?;
+    apply_custom_pads(&mut definition, &custom)?;
+    if back {
+        for child in &mut definition.items {
+            if !konnect_ipc::builders::any_is(child, "kiapi.board.types.BoardText") {
+                continue;
+            }
+            let mut text = kiapi::board::types::BoardText::decode(child.value.as_slice())?;
+            if is_side_specific_layer(text.layer) {
+                if let Some(attributes) =
+                    text.text.as_mut().and_then(|text| text.attributes.as_mut())
+                {
+                    attributes.mirrored = true;
+                }
+            }
+            *child = konnect_ipc::builders::pack_any(&text, "kiapi.board.types.BoardText");
+        }
+    }
+    definition.reference_field = current_definition.reference_field.clone();
+    definition.value_field = current_definition.value_field.clone();
+    definition.datasheet_field = current_definition.datasheet_field.clone();
+    definition.description_field = current_definition.description_field.clone();
+    definition.items.extend(
+        current_definition
+            .items
+            .iter()
+            .filter(|child| konnect_ipc::builders::any_is(child, "kiapi.board.types.Field"))
+            .cloned(),
+    );
+
+    let mut replaced = current.clone();
+    replaced.definition = Some(definition);
+    apply_library_data(&mut replaced, part)?;
+    apply_footprint_fields(
+        &mut replaced,
+        reference,
+        value,
+        symbol_path,
+        *dnp,
+        pad_nets,
+        net_codes,
+    )?;
+    Ok(konnect_ipc::builders::pack_any(
+        &replaced,
+        "kiapi.board.types.FootprintInstance",
+    ))
+}
+
+// The three helpers below follow `update_footprints_from_library`'s mirror
+// rules (`pcb_footprint_update.rs`) exactly, so a part replaced on the back
+// is built the way a refreshed one is. They are copied rather than shared
+// only because that module is outside this change.
+
+/// A library pad as it sits on a footprint flipped to the back.
+fn mirror_pad_to_back(
+    pad: &konnect_ipc::IpcPadDefinition,
+) -> Result<konnect_ipc::IpcPadDefinition> {
+    let mut mirrored = pad.clone();
+    mirrored.y = -mirrored.y;
+    mirrored.rotation = -mirrored.rotation;
+    mirrored.layers = mirrored
+        .layers
+        .iter()
+        .map(|layer| flip_layer_name(layer))
+        .collect::<Result<_>>()?;
+    Ok(mirrored)
+}
+
+/// A library drawing as it sits on a footprint flipped to the back.
+fn mirror_graphic_to_back(
+    graphic: &konnect_ipc::IpcGraphicDefinition,
+) -> Result<konnect_ipc::IpcGraphicDefinition> {
+    use konnect_ipc::IpcGraphicDefinition as Graphic;
+
+    let point = |(x, y): (f64, f64)| (x, -y);
+    Ok(match graphic {
+        Graphic::Line {
+            start,
+            end,
+            layer,
+            width,
+        } => Graphic::Line {
+            start: point(*start),
+            end: point(*end),
+            layer: flip_layer_name(layer)?,
+            width: *width,
+        },
+        Graphic::Rect {
+            start,
+            end,
+            layer,
+            width,
+            filled,
+        } => Graphic::Rect {
+            start: point(*start),
+            end: point(*end),
+            layer: flip_layer_name(layer)?,
+            width: *width,
+            filled: *filled,
+        },
+        Graphic::Circle {
+            center,
+            end,
+            layer,
+            width,
+            filled,
+        } => Graphic::Circle {
+            center: point(*center),
+            end: point(*end),
+            layer: flip_layer_name(layer)?,
+            width: *width,
+            filled: *filled,
+        },
+        Graphic::Arc {
+            start,
+            mid,
+            end,
+            layer,
+            width,
+        } => Graphic::Arc {
+            start: point(*end),
+            mid: point(*mid),
+            end: point(*start),
+            layer: flip_layer_name(layer)?,
+            width: *width,
+        },
+        Graphic::Poly {
+            points,
+            layer,
+            width,
+            filled,
+        } => Graphic::Poly {
+            points: points.iter().copied().map(point).collect(),
+            layer: flip_layer_name(layer)?,
+            width: *width,
+            filled: *filled,
+        },
+        Graphic::Text {
+            text,
+            position,
+            rotation,
+            layer,
+            size,
+            stroke_width_mm,
+        } => Graphic::Text {
+            text: text.clone(),
+            position: point(*position),
+            rotation: 180.0 - rotation,
+            layer: flip_layer_name(layer)?,
+            size: *size,
+            stroke_width_mm: *stroke_width_mm,
+        },
+    })
+}
+
+/// The other side's layer for a side-specific footprint layer.
+fn flip_layer_name(layer: &str) -> Result<String> {
+    let flipped = match layer {
+        "F.Cu" => "B.Cu",
+        "B.Cu" => "F.Cu",
+        "F.Adhes" => "B.Adhes",
+        "B.Adhes" => "F.Adhes",
+        "F.Paste" => "B.Paste",
+        "B.Paste" => "F.Paste",
+        "F.SilkS" | "F.Silkscreen" => "B.SilkS",
+        "B.SilkS" | "B.Silkscreen" => "F.SilkS",
+        "F.Mask" => "B.Mask",
+        "B.Mask" => "F.Mask",
+        "F.CrtYd" | "F.Courtyard" => "B.CrtYd",
+        "B.CrtYd" | "B.Courtyard" => "F.CrtYd",
+        "F.Fab" => "B.Fab",
+        "B.Fab" => "F.Fab",
+        "*.Cu" | "*.Mask" | "*.Paste" => layer,
+        other if other.starts_with("F.") || other.starts_with("B.") => {
+            bail!("unsupported side-specific footprint layer '{other}'")
+        }
+        other => other,
+    };
+    Ok(flipped.to_string())
+}
+
+/// Whether a board layer belongs to one side, so text on it reads mirrored
+/// when the footprint is on the back.
+fn is_side_specific_layer(layer: i32) -> bool {
+    use konnect_ipc::gen::kiapi::board::types::BoardLayer;
+
+    matches!(
+        BoardLayer::try_from(layer).ok(),
+        Some(
+            BoardLayer::BlFCu
+                | BoardLayer::BlBCu
+                | BoardLayer::BlFAdhes
+                | BoardLayer::BlBAdhes
+                | BoardLayer::BlFPaste
+                | BoardLayer::BlBPaste
+                | BoardLayer::BlFSilkS
+                | BoardLayer::BlBSilkS
+                | BoardLayer::BlFMask
+                | BoardLayer::BlBMask
+                | BoardLayer::BlFCrtYd
+                | BoardLayer::BlBCrtYd
+                | BoardLayer::BlFFab
+                | BoardLayer::BlBFab
+        )
+    )
 }
 
 #[cfg(test)]
@@ -4459,6 +5711,11 @@ mod tests {
         "Package_DFN_QFN:Texas_RJE0020A_VQFN-20-1EP_3x3mm_P0.45mm_EP0.675x0.76mm";
     const GENERIC_VQFN: &str = "Package_DFN_QFN:VQFN-20-1EP_3x3mm_P0.45mm_EP1.55x1.55mm";
     const STOCK_0603: &str = "Capacitor_SMD:C_0603_1608Metric";
+    /// The two stock footprints with their custom pads asking for convex-hull
+    /// zone clearance, which KiCad 10's API cannot carry: footprints the sync
+    /// still cannot place, now that the stock ones can be.
+    const HULL_TEXAS: &str = "Package_DFN_QFN:Konnect_Hull_Texas_RJE0020A";
+    const HULL_GENERIC: &str = "Package_DFN_QFN:Konnect_Hull_VQFN-20";
 
     /// A project whose own `fp-lib-table` resolves three stock KiCad 10.0.5
     /// footprints: the two with custom-shape pads that #657 met on a real
@@ -4487,7 +5744,20 @@ mod tests {
                 include_bytes!("../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"),
             ),
         ];
-        for (footprint_id, source) in stock {
+        let hull = |source: &[u8]| {
+            String::from_utf8(source.to_vec())
+                .unwrap()
+                .replace("(clearance outline)", "(clearance convexhull)")
+                .into_bytes()
+        };
+        let hulls = [
+            (HULL_TEXAS, hull(stock[0].1)),
+            (HULL_GENERIC, hull(stock[1].1)),
+        ];
+        for (footprint_id, source) in stock
+            .into_iter()
+            .chain(hulls.iter().map(|(id, source)| (*id, source.as_slice())))
+        {
             let (library, name) = footprint_id.split_once(':').unwrap();
             let directory = temp.path().join(format!("{library}.pretty"));
             std::fs::create_dir_all(&directory).unwrap();
@@ -4531,6 +5801,9 @@ mod tests {
             diagnostics: Vec::new(),
             unassigned: Vec::new(),
             staging: None,
+            options: SyncOptions::default(),
+            routed_pad_changes: Vec::new(),
+            zones_on_board: false,
         }
     }
 
@@ -4540,10 +5813,10 @@ mod tests {
     fn every_unusable_footprint_is_named_with_the_parts_that_need_it() {
         let (_temp, board) = project_with_stock_footprints();
         let plan = plan_adding(vec![
-            planned_add("U1", TEXAS_VQFN, &["1"]),
+            planned_add("U1", HULL_TEXAS, &["1"]),
             planned_add("C1", STOCK_0603, &["1", "2"]),
-            planned_add("U3", GENERIC_VQFN, &["1"]),
-            planned_add("U2", TEXAS_VQFN, &["1"]),
+            planned_add("U3", HULL_GENERIC, &["1"]),
+            planned_add("U2", HULL_TEXAS, &["1"]),
         ]);
 
         let (prepared, unprepared) = prepare_additions(&board, &plan);
@@ -4561,23 +5834,24 @@ mod tests {
 
         let texas = &diagnostics[0];
         assert_eq!(texas.code, "unsupported_library_footprint");
-        assert_eq!(texas.footprint_id.as_deref(), Some(TEXAS_VQFN));
+        assert_eq!(texas.footprint_id.as_deref(), Some(HULL_TEXAS));
         assert_eq!(texas.references, ["U1", "U2"]);
         assert_eq!(
             texas.reference, None,
             "two parts are concerned, so no single one is named"
         );
         assert!(
-            texas.message.contains(TEXAS_VQFN)
+            texas.message.contains(HULL_TEXAS)
                 && texas.message.contains("U1, U2")
-                && texas.message.contains("custom-shape pads"),
+                && texas.message.contains("custom-shape pad '1'")
+                && texas.message.contains("convex-hull"),
             "{}",
             texas.message
         );
 
         let generic = &diagnostics[1];
         assert_eq!(generic.code, "unsupported_library_footprint");
-        assert_eq!(generic.footprint_id.as_deref(), Some(GENERIC_VQFN));
+        assert_eq!(generic.footprint_id.as_deref(), Some(HULL_GENERIC));
         assert_eq!(generic.references, ["U3"]);
         assert_eq!(generic.reference.as_deref(), Some("U3"));
     }
@@ -4597,7 +5871,7 @@ mod tests {
         let plan = plan_adding(vec![
             planned_add("J1", "Konnect_No_Such_Library:Nothing", &["1"]),
             planned_add("C9", "Capacitor_SMD:Unreadable", &["1"]),
-            planned_add("U1", TEXAS_VQFN, &["1"]),
+            planned_add("U1", HULL_TEXAS, &["1"]),
         ]);
 
         let (prepared, unprepared) = prepare_additions(&board, &plan);
@@ -4622,7 +5896,7 @@ mod tests {
     fn a_message_is_bounded_and_the_reference_list_is_complete() {
         let references = (1..=30).map(|n| format!("C{n}")).collect::<Vec<_>>();
         let diagnostic = UnpreparedFootprint {
-            footprint_id: TEXAS_VQFN.to_string(),
+            footprint_id: HULL_TEXAS.to_string(),
             references: references.clone(),
             code: "unsupported_library_footprint",
             reason: "custom-shape pads".to_string(),
@@ -4883,6 +6157,11 @@ mod tests {
                         return Some(crate::tools::pcb_board::board_mock::kicad_bounding_boxes(
                             command,
                             |kiid| {
+                                // A footprint a test put on the board first
+                                // is measured as a 10 mm square at (20, 25).
+                                if kiid.ends_with("-kiid") {
+                                    return (20.0, 25.0, 10.0, 10.0);
+                                }
                                 assert_eq!(kiid, "outline", "only the outline is listed");
                                 outline.expect("an outline to measure")
                             },
@@ -4948,6 +6227,23 @@ mod tests {
                         let request =
                             kiapi::common::commands::UpdateItems::decode(command.value.as_slice())
                                 .expect("UpdateItems request");
+                        // The board now holds the updated item in place of
+                        // the one with its KIID, as KiCad's does.
+                        let kiid = |item: &prost_types::Any| {
+                            kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
+                                .ok()
+                                .and_then(|footprint| footprint.id)
+                                .map(|id| id.value)
+                        };
+                        let mut board = board_items.lock().unwrap();
+                        for updated in &request.items {
+                            for held in board.iter_mut() {
+                                if kiid(held).is_some() && kiid(held) == kiid(updated) {
+                                    *held = updated.clone();
+                                }
+                            }
+                        }
+                        drop(board);
                         return Some(konnect_ipc::builders::pack_any(
                             &kiapi::common::commands::UpdateItemsResponse {
                                 header: None,
@@ -5269,10 +6565,10 @@ mod tests {
 
         let refused = served
             .dry_run(&exported_netlist(&[
-                ("U1", TEXAS_VQFN, &["1", "2"]),
+                ("U1", HULL_TEXAS, &["1", "2"]),
                 ("C1", STOCK_0603, &["1", "2"]),
-                ("U3", GENERIC_VQFN, &["1", "2"]),
-                ("U2", TEXAS_VQFN, &["1", "2"]),
+                ("U3", HULL_GENERIC, &["1", "2"]),
+                ("U2", HULL_TEXAS, &["1", "2"]),
             ]))
             .await;
 
@@ -5286,22 +6582,24 @@ mod tests {
                 {
                     "code": "unsupported_library_footprint",
                     "message": format!(
-                        "{TEXAS_VQFN} cannot be placed (needed by U1, U2): custom-shape pads \
-                         are not supported by KiCad 10's typed placement path"
+                        "{HULL_TEXAS} cannot be placed (needed by U1, U2): custom-shape pad '1' cannot be placed: it asks for convex-hull zone clearance, \
+                         which KiCad 10's API cannot set (no PadStack or Pad field carries a \
+                         custom pad's clearance mode)"
                     ),
                     "reference": null,
                     "references": ["U1", "U2"],
-                    "footprint_id": TEXAS_VQFN
+                    "footprint_id": HULL_TEXAS
                 },
                 {
                     "code": "unsupported_library_footprint",
                     "message": format!(
-                        "{GENERIC_VQFN} cannot be placed (needed by U3): custom-shape pads \
-                         are not supported by KiCad 10's typed placement path"
+                        "{HULL_GENERIC} cannot be placed (needed by U3): custom-shape pad '1' cannot be placed: it asks for convex-hull zone clearance, \
+                         which KiCad 10's API cannot set (no PadStack or Pad field carries a \
+                         custom pad's clearance mode)"
                     ),
                     "reference": "U3",
                     "references": ["U3"],
-                    "footprint_id": GENERIC_VQFN
+                    "footprint_id": HULL_GENERIC
                 }
             ])
         );
@@ -5373,7 +6671,7 @@ mod tests {
 
         // The same keys as a diagnostic from planning, so one reader serves both.
         let planned = served
-            .dry_run(&exported_netlist(&[("U1", TEXAS_VQFN, &["1"])]))
+            .dry_run(&exported_netlist(&[("U1", HULL_TEXAS, &["1"])]))
             .await;
         let keys = |diagnostic: &serde_json::Value| {
             diagnostic
@@ -5583,5 +6881,1033 @@ mod tests {
             "{}",
             refusal.1
         );
+    }
+
+    // ─── Opt-in footprint replacement and routed pad-net changes ────────────
+
+    const REPLACE: SyncOptions = SyncOptions {
+        replace_changed_footprints: true,
+        allow_routed_pad_net_change: false,
+    };
+    const ALLOW_ROUTED: SyncOptions = SyncOptions {
+        replace_changed_footprints: false,
+        allow_routed_pad_net_change: true,
+    };
+
+    fn one_resistor_design() -> ExportedDesign {
+        ExportedDesign {
+            components: vec![resistor("R1", "/sheet/existing")],
+            skipped: Vec::new(),
+            unassigned: Vec::new(),
+        }
+    }
+
+    /// A board R1 the schematic has since moved to an 0805, flipped to the
+    /// back, rotated and locked.
+    fn swapped_resistor() -> BoardFootprint {
+        let mut footprint = board_resistor("R1", Some("/sheet/existing"));
+        footprint.footprint_id = "Resistor_SMD:R_0805_2012Metric".to_string();
+        footprint.layer = "B.Cu".to_string();
+        footprint.rotation = 90.0;
+        footprint.locked = true;
+        footprint
+    }
+
+    #[test]
+    fn without_the_option_a_changed_footprint_is_still_refused_word_for_word() {
+        let board = board_with(vec![swapped_resistor()]);
+
+        let plan = plan_sync("netlist", &one_resistor_design(), &board);
+        let explicit = plan_sync_with(
+            "netlist",
+            &one_resistor_design(),
+            &board,
+            SyncOptions::default(),
+        );
+
+        assert_eq!(plan, explicit);
+        assert_eq!(plan.status, PlanStatus::Conflict);
+        assert_eq!(
+            plan.diagnostics,
+            [conflict(
+                "footprint_id_changed",
+                "R1 uses Resistor_SMD:R_0805_2012Metric on the board but \
+                 Resistor_SMD:R_0603_1608Metric in the schematic"
+                    .to_string(),
+                Some("R1"),
+            )]
+        );
+        assert_eq!(
+            plan.plan_revision,
+            plan_revision("netlist", &board),
+            "both options off keeps the revision a plan always had"
+        );
+    }
+
+    #[test]
+    fn a_changed_footprint_is_planned_as_a_replacement_keeping_its_pose() {
+        let board = board_with(vec![swapped_resistor()]);
+
+        let plan = plan_sync_with("netlist", &one_resistor_design(), &board, REPLACE);
+
+        assert_eq!(plan.status, PlanStatus::Ready, "{plan:#?}");
+        assert_eq!(plan.counts.updated.planned, 1);
+        assert_eq!(
+            plan.changes,
+            [PlannedChange::Replace {
+                kiid: "R1-kiid".to_string(),
+                reference: "R1".to_string(),
+                value: "10k".to_string(),
+                old_footprint_id: "Resistor_SMD:R_0805_2012Metric".to_string(),
+                footprint_id: "Resistor_SMD:R_0603_1608Metric".to_string(),
+                symbol_path: "/sheet/existing".to_string(),
+                dnp: false,
+                pad_nets: resistor("R1", "").pad_nets,
+                preserve: PreservedBoardState {
+                    position: Point { x: 1.0, y: 2.0 },
+                    rotation: 90.0,
+                    layer: "B.Cu".to_string(),
+                    locked: true,
+                },
+            }]
+        );
+        assert_ne!(
+            plan.plan_revision,
+            plan_sync("netlist", &one_resistor_design(), &board).plan_revision,
+            "a revision from a call without the option must not apply this plan"
+        );
+        let body = response_body(&plan);
+        assert_eq!(
+            body["replaced_footprints"],
+            serde_json::json!([{
+                "reference": "R1",
+                "kiid": "R1-kiid",
+                "old_footprint_id": "Resistor_SMD:R_0805_2012Metric",
+                "new_footprint_id": "Resistor_SMD:R_0603_1608Metric",
+                "kept": {
+                    "position": { "x": 1.0, "y": 2.0 },
+                    "rotation": 90.0,
+                    "layer": "B.Cu",
+                    "locked": true
+                }
+            }])
+        );
+        assert_eq!(body["changes"][0]["kind"], "replace");
+    }
+
+    /// The live footprint's pads do not matter to a replacement: it gets the
+    /// new footprint's, which `additions_missing_pads` checks.
+    #[test]
+    fn a_replacement_is_not_held_to_the_old_footprints_pads() {
+        let mut footprint = swapped_resistor();
+        footprint.pad_numbers = BTreeSet::from(["1".to_string()]);
+        footprint.pad_nets.remove("2");
+
+        let plan = plan_sync_with(
+            "netlist",
+            &one_resistor_design(),
+            &board_with(vec![footprint]),
+            REPLACE,
+        );
+
+        assert_eq!(plan.status, PlanStatus::Ready, "{plan:#?}");
+        let missing = additions_missing_pads(
+            &plan,
+            &BTreeMap::from([(
+                "Resistor_SMD:R_0603_1608Metric".to_string(),
+                prepared_with_pads(&["1"]),
+            )]),
+        );
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].code, "footprint_pad_missing");
+        assert_eq!(missing[0].reference.as_deref(), Some("R1"));
+    }
+
+    fn prepared_with_pads(numbers: &[&str]) -> PreparedFootprint {
+        let mut part = prepare_footprint_source(include_str!(
+            "../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+        ))
+        .unwrap();
+        part.pads
+            .retain(|pad| numbers.contains(&pad.number.as_str()));
+        part
+    }
+
+    fn response_body(plan: &SyncPlan) -> serde_json::Value {
+        let result = sync_response(plan, "ready", 1, false);
+        let ToolContent::Text { text } = &result.content[0] else {
+            panic!("a text response");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// The board of `removing_a_pad_from_a_routed_net_conflicts_the_whole_plan`:
+    /// R1 pad 1 is on VCC, which has routed copper, and the schematic leaves
+    /// it unconnected.
+    fn routed_vcc() -> (ExportedDesign, BoardState) {
+        let design = ExportedDesign {
+            components: vec![DesignComponent {
+                pad_nets: BTreeMap::from([("2".to_string(), "GND".to_string())]),
+                ..resistor("R1", "/sheet/existing")
+            }],
+            skipped: Vec::new(),
+            unassigned: Vec::new(),
+        };
+        let mut board = board_with(vec![board_resistor("R1", Some("/sheet/existing"))]);
+        board.routed_nets = BTreeMap::from([("VCC".to_string(), 3)]);
+        (design, board)
+    }
+
+    #[test]
+    fn an_allowed_routed_pad_change_is_planned_and_named() {
+        let (design, board) = routed_vcc();
+
+        let refused = plan_sync("netlist", &design, &board);
+        assert_eq!(refused.status, PlanStatus::Conflict);
+        assert_eq!(refused.diagnostics[0].code, "routed_pad_net_change");
+        assert!(refused.routed_pad_changes.is_empty());
+
+        let plan = plan_sync_with("netlist", &design, &board, ALLOW_ROUTED);
+
+        assert_eq!(plan.status, PlanStatus::Ready, "{plan:#?}");
+        assert_eq!(plan.counts.pads_reassigned.planned, 1);
+        assert_eq!(
+            plan.routed_pad_changes,
+            [RoutedPadNetChange {
+                reference: "R1".to_string(),
+                pad: "1".to_string(),
+                old_net: "VCC".to_string(),
+                new_net: String::new(),
+                attached_copper: Vec::new(),
+                footprint_kiid: "R1-kiid".to_string(),
+            }]
+        );
+        let body = response_body(&plan);
+        assert_eq!(
+            body["routed_pad_net_changes"],
+            serde_json::json!([{
+                "reference": "R1",
+                "pad": "1",
+                "old_net": "VCC",
+                "new_net": "",
+                "attached_copper": []
+            }])
+        );
+        assert_eq!(body["zones_not_inspected"], false);
+        assert!(body.get("replaced_footprints").is_none());
+    }
+
+    /// One option does not imply the other: a replacement whose routed pad
+    /// changes net is still refused without `allow_routed_pad_net_change`.
+    #[test]
+    fn a_replacement_does_not_allow_a_routed_pad_change_by_itself() {
+        let (design, mut board) = routed_vcc();
+        board.footprints[0].footprint_id = "Resistor_SMD:R_0805_2012Metric".to_string();
+
+        let refused = plan_sync_with("netlist", &design, &board, REPLACE);
+        assert_eq!(refused.status, PlanStatus::Conflict);
+        assert_eq!(refused.diagnostics[0].code, "routed_pad_net_change");
+        assert!(refused.changes.is_empty());
+
+        let both = SyncOptions {
+            replace_changed_footprints: true,
+            allow_routed_pad_net_change: true,
+        };
+        let plan = plan_sync_with("netlist", &design, &board, both);
+        assert_eq!(plan.status, PlanStatus::Ready, "{plan:#?}");
+        assert!(matches!(plan.changes[0], PlannedChange::Replace { .. }));
+        assert_eq!(plan.routed_pad_changes.len(), 1);
+    }
+
+    /// A conflict anywhere in the plan clears the routed-pad report with the
+    /// changes, so nothing reads as planned.
+    #[test]
+    fn a_conflicting_plan_reports_no_routed_pad_change() {
+        let (mut design, mut board) = routed_vcc();
+        design.components.push(resistor("R2", "/sheet/other"));
+        let mut other = board_resistor("R2", Some("/sheet/other"));
+        other.footprint_id = "Resistor_SMD:R_0805_2012Metric".to_string();
+        board.footprints.push(other);
+
+        let plan = plan_sync_with("netlist", &design, &board, ALLOW_ROUTED);
+
+        assert_eq!(plan.status, PlanStatus::Conflict);
+        assert!(plan.routed_pad_changes.is_empty());
+        assert!(plan.changes.is_empty());
+    }
+
+    fn copper(
+        kind: &'static str,
+        id: &str,
+        layer: Option<i32>,
+        ends: &[(f64, f64)],
+    ) -> RoutedCopper {
+        RoutedCopper {
+            kind,
+            id: id.to_string(),
+            net: "VCC".to_string(),
+            layer,
+            ends: ends.to_vec(),
+            reach: 0.1,
+        }
+    }
+
+    #[test]
+    fn copper_touching_a_pad_is_found_by_its_ends_and_its_layer() {
+        use konnect_ipc::gen::kiapi::board::types::BoardLayer;
+        let front = BoardLayer::BlFCu as i32;
+        let back = BoardLayer::BlBCu as i32;
+        // A 1 mm square pad at (10, 10), copper on the front only.
+        let square = vec![(9.5, 9.5), (10.5, 9.5), (10.5, 10.5), (9.5, 10.5)];
+        let outlines = BTreeMap::from([
+            (
+                front,
+                std::collections::HashMap::from([("pad-1".to_string(), square)]),
+            ),
+            (back, std::collections::HashMap::new()),
+        ]);
+        let items = [
+            copper(
+                "track",
+                "ends-inside",
+                Some(front),
+                &[(10.0, 10.0), (20.0, 10.0)],
+            ),
+            // Its centre line stops 0.05 mm short; its own half width covers it.
+            copper(
+                "track",
+                "edge-by-width",
+                Some(front),
+                &[(0.0, 10.0), (9.45, 10.0)],
+            ),
+            copper(
+                "track",
+                "elsewhere",
+                Some(front),
+                &[(30.0, 30.0), (40.0, 30.0)],
+            ),
+            copper(
+                "track",
+                "other-layer",
+                Some(back),
+                &[(10.0, 10.0), (20.0, 10.0)],
+            ),
+            copper("arc", "arc-in", Some(front), &[(15.0, 15.0), (10.2, 10.2)]),
+            copper("via", "via-in-pad", None, &[(10.1, 9.9)]),
+            copper("via", "via-away", None, &[(12.0, 12.0)]),
+        ];
+
+        let attached = copper_touching_pads(&["pad-1".to_string()], &outlines, items.iter());
+
+        assert_eq!(
+            attached,
+            [
+                AttachedCopper {
+                    kind: "track",
+                    id: "ends-inside".to_string(),
+                    layer: Some("F.Cu".to_string()),
+                },
+                AttachedCopper {
+                    kind: "track",
+                    id: "edge-by-width".to_string(),
+                    layer: Some("F.Cu".to_string()),
+                },
+                AttachedCopper {
+                    kind: "arc",
+                    id: "arc-in".to_string(),
+                    layer: Some("F.Cu".to_string()),
+                },
+                AttachedCopper {
+                    kind: "via",
+                    id: "via-in-pad".to_string(),
+                    layer: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn live_copper_items_are_read_with_their_ends_and_reach() {
+        use konnect_ipc::gen::kiapi;
+        let net = Some(kiapi::board::types::Net {
+            code: None,
+            name: "VCC".to_string(),
+        });
+        let id = |value: &str| {
+            Some(kiapi::common::types::Kiid {
+                value: value.to_string(),
+            })
+        };
+        let track = kiapi::board::types::Track {
+            id: id("t1"),
+            start: Some(konnect_ipc::builders::vec2(1.0, 2.0)),
+            end: Some(konnect_ipc::builders::vec2(3.0, 4.0)),
+            width: Some(kiapi::common::types::Distance { value_nm: 250_000 }),
+            layer: kiapi::board::types::BoardLayer::BlBCu as i32,
+            net: net.clone(),
+            ..Default::default()
+        };
+        let read = RoutedCopper::of_track(&track).unwrap();
+        assert_eq!(read.ends, [(1.0, 2.0), (3.0, 4.0)]);
+        assert_eq!(read.reach, 0.125);
+        assert_eq!(read.net, "VCC");
+
+        let unnetted = kiapi::board::types::Track { net: None, ..track };
+        assert!(RoutedCopper::of_track(&unnetted).is_none());
+
+        let via = kiapi::board::types::Via {
+            id: id("v1"),
+            position: Some(konnect_ipc::builders::vec2(5.0, 6.0)),
+            pad_stack: Some(kiapi::board::types::PadStack {
+                copper_layers: vec![kiapi::board::types::PadStackLayer {
+                    size: Some(konnect_ipc::builders::vec2(0.6, 0.6)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            net,
+            ..Default::default()
+        };
+        let read = RoutedCopper::of_via(&via).unwrap();
+        assert_eq!(
+            (read.kind, read.layer, read.ends.clone()),
+            ("via", None, vec![(5.0, 6.0)])
+        );
+        assert!((read.reach - 0.3).abs() < 1e-9);
+    }
+
+    // ─── Custom-shape pads ──────────────────────────────────────────────────
+
+    const TEXAS_SOURCE: &str =
+        include_str!("../../tests/fixtures/custom_pads_texas_rje0020a_kicad10.kicad_mod");
+
+    /// The stock footprint #657 met is now prepared: its eight corner pads
+    /// keep their circle anchors and polygons, and every other pad is read
+    /// as before.
+    #[test]
+    fn a_stock_custom_pad_footprint_is_prepared_with_its_primitives() {
+        use konnect_ipc::gen::kiapi::board::types::PadStackShape;
+
+        let part = prepare_footprint_source(TEXAS_SOURCE).unwrap();
+        let root = konnect_sexp::parse_sexp(TEXAS_SOURCE).unwrap();
+
+        assert_eq!(part.pads.len(), root.find_all("pad").len());
+        let custom_numbers = part
+            .custom_pads
+            .keys()
+            .map(|index| part.pads[*index].number.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            custom_numbers,
+            ["1", "5", "6", "10", "11", "15", "16", "20"]
+        );
+        for (index, pad) in &part.custom_pads {
+            assert_eq!(part.pads[*index].shape, "custom");
+            assert_eq!(pad.anchor, PadStackShape::PssCircle);
+            assert!(matches!(
+                pad.primitives.as_slice(),
+                [PadPrimitive::Poly { filled: true, points, .. }] if points.len() >= 3
+            ));
+        }
+        // Index 0 is the unnumbered paste pad that comes first in the file.
+        let pad_one = &part.custom_pads[&1];
+        let PadPrimitive::Poly { points, .. } = &pad_one.primitives[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            points[0],
+            (-0.4275, -0.09),
+            "pad-local, as the library has it"
+        );
+        assert!(
+            part.pads
+                .iter()
+                .filter(|pad| pad.shape == "roundrect")
+                .count()
+                == 13,
+            "the twelve signal pads and the paste pad are untouched"
+        );
+
+        let generic = prepare_footprint_source(include_str!(
+            "../../tests/fixtures/custom_pads_vqfn20_kicad10.kicad_mod"
+        ))
+        .unwrap();
+        assert_eq!(generic.custom_pads.len(), 8);
+    }
+
+    #[test]
+    fn an_added_custom_pad_footprint_carries_its_shape_anchor_and_primitives() {
+        use kiapi::board::types::PadStackShape;
+        use konnect_ipc::gen::kiapi;
+
+        let part = prepare_footprint_source(TEXAS_SOURCE).unwrap();
+        let change = planned_add("U1", TEXAS_VQFN, &["1", "2"]);
+
+        let item = build_added_footprint(&change, &part, &BTreeMap::new()).unwrap();
+
+        let footprint =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        let pads = footprint
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter(|child| konnect_ipc::builders::any_is(child, "kiapi.board.types.Pad"))
+            .map(|child| kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap())
+            .collect::<Vec<_>>();
+        let pad = |number: &str| pads.iter().find(|pad| pad.number == number).unwrap();
+        let copper = |number: &str| pad(number).pad_stack.clone().unwrap().copper_layers[0].clone();
+
+        let corner = copper("1");
+        assert_eq!(corner.shape, PadStackShape::PssCustom as i32);
+        assert_eq!(corner.custom_anchor_shape, PadStackShape::PssCircle as i32);
+        assert_eq!(corner.custom_shapes.len(), 1);
+        let Some(kiapi::common::types::graphic_shape::Geometry::Polygon(polygon)) = corner
+            .custom_shapes[0]
+            .shape
+            .as_ref()
+            .and_then(|shape| shape.geometry.clone())
+        else {
+            panic!("a polygon primitive");
+        };
+        let first = polygon.polygons[0].outline.as_ref().unwrap().nodes[0].geometry;
+        assert_eq!(
+            first,
+            Some(kiapi::common::types::poly_line_node::Geometry::Point(
+                konnect_ipc::builders::vec2(-0.4275, -0.09)
+            )),
+            "primitives stay pad-local: KiCad holds them relative to the pad"
+        );
+        assert_eq!(pad("1").net.as_ref().unwrap().name, "U1-1");
+
+        let plain = copper("2");
+        assert_eq!(plain.shape, PadStackShape::PssRoundrect as i32);
+        assert!(plain.custom_shapes.is_empty());
+
+        let shapes = footprint_shapes(std::iter::once(&item));
+        assert_eq!(shapes["U1"].custom_pads, 8);
+    }
+
+    fn custom_pad_node(options: &str, primitives: &str) -> SexpNode {
+        konnect_sexp::parse_sexp(&format!(
+            "(pad \"1\" smd custom (at 0 0) (size 0.2 0.2) (layers \"F.Cu\") \
+             (options {options}) (primitives {primitives}))"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn each_primitive_kind_is_read_and_the_unsendable_are_refused() {
+        use konnect_ipc::gen::kiapi::board::types::PadStackShape;
+
+        let pad = parse_custom_pad(&custom_pad_node(
+            "(clearance outline) (anchor rect)",
+            "(gr_line (start 0 0) (end 1 0) (width 0.2)) \
+             (gr_arc (start 0 0) (mid 0.5 0.5) (end 1 0) (stroke (width 0.1))) \
+             (gr_circle (center 0 0) (end 0.3 0.4) (width 0)) \
+             (gr_rect (start 0 0) (end 1 1) (width 0.1) (fill no)) \
+             (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (width 0))",
+        ))
+        .unwrap();
+        assert_eq!(pad.anchor, PadStackShape::PssRectangle);
+        assert_eq!(
+            pad.primitives,
+            [
+                PadPrimitive::Line {
+                    start: (0.0, 0.0),
+                    end: (1.0, 0.0),
+                    width: 0.2
+                },
+                PadPrimitive::Arc {
+                    start: (0.0, 0.0),
+                    mid: (0.5, 0.5),
+                    end: (1.0, 0.0),
+                    width: 0.1
+                },
+                PadPrimitive::Circle {
+                    center: (0.0, 0.0),
+                    radius: 0.5,
+                    width: 0.0,
+                    filled: true
+                },
+                PadPrimitive::Rect {
+                    start: (0.0, 0.0),
+                    end: (1.0, 1.0),
+                    width: 0.1,
+                    filled: false
+                },
+                PadPrimitive::Poly {
+                    points: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
+                    width: 0.0,
+                    filled: true
+                },
+            ]
+        );
+
+        let refusal = |options: &str, primitives: &str| {
+            format!(
+                "{:#}",
+                parse_custom_pad(&custom_pad_node(options, primitives)).unwrap_err()
+            )
+        };
+        let poly = "(gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)))";
+        assert!(refusal("(clearance convexhull)", poly).contains("convex-hull"));
+        assert!(refusal("(anchor oval)", poly).contains("anchor 'oval'"));
+        assert!(refusal("", "(gr_text \"A\" (at 0 0))").contains("'gr_text'"));
+        assert!(refusal(
+            "",
+            "(gr_poly (pts (xy 0 0) (arc (start 1 0) (mid 1 1) (end 0 1))))"
+        )
+        .contains("'arc' outline segments"));
+        assert!(refusal("", "").contains("no primitives"));
+    }
+
+    #[test]
+    fn a_primitive_on_the_back_is_mirrored_in_pad_local_y() {
+        let arc = PadPrimitive::Arc {
+            start: (0.0, 1.0),
+            mid: (0.5, 2.0),
+            end: (1.0, 1.0),
+            width: 0.1,
+        };
+        assert_eq!(
+            arc.mirrored(),
+            PadPrimitive::Arc {
+                start: (1.0, -1.0),
+                mid: (0.5, -2.0),
+                end: (0.0, -1.0),
+                width: 0.1,
+            },
+            "the ends trade so the sweep keeps its direction"
+        );
+        let poly = PadPrimitive::Poly {
+            points: vec![(0.0, 1.0), (1.0, 2.0), (2.0, -3.0)],
+            width: 0.0,
+            filled: true,
+        };
+        assert_eq!(
+            poly.mirrored(),
+            PadPrimitive::Poly {
+                points: vec![(0.0, -1.0), (1.0, -2.0), (2.0, 3.0)],
+                width: 0.0,
+                filled: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_quoted_pad_number_does_not_hide_its_custom_shape() {
+        let source = TEXAS_SOURCE.replacen("(pad \"1\" smd custom", "(pad \"(1)\" smd custom", 1);
+        let part = prepare_footprint_source(&source).unwrap();
+        assert_eq!(part.pads[1].number, "(1)");
+        assert_eq!(part.pads[1].shape, "custom");
+        assert!(part.custom_pads.contains_key(&1));
+    }
+
+    // ─── Building a replacement ─────────────────────────────────────────────
+
+    /// A live SOIC footprint at (25, 30), rotated 90°, on the back and locked,
+    /// with one instance-only field, which the schematic now wants as `part`.
+    fn live_back_soic() -> prost_types::Any {
+        use konnect_ipc::gen::kiapi;
+        let item = footprint_with_artwork("U1");
+        let mut footprint =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        footprint.layer = kiapi::board::types::BoardLayer::BlBCu as i32;
+        footprint.locked = kiapi::common::types::LockedState::LsLocked as i32;
+        footprint.orientation = Some(kiapi::common::types::Angle {
+            value_degrees: 90.0,
+        });
+        let definition = footprint.definition.as_mut().unwrap();
+        definition
+            .reference_field
+            .as_mut()
+            .unwrap()
+            .text
+            .as_mut()
+            .unwrap()
+            .text
+            .as_mut()
+            .unwrap()
+            .position = Some(konnect_ipc::builders::vec2(26.0, 27.5));
+        definition.items.push(konnect_ipc::builders::pack_any(
+            &kiapi::board::types::Field {
+                name: "MPN".to_string(),
+                ..Default::default()
+            },
+            "kiapi.board.types.Field",
+        ));
+        konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+    }
+
+    fn replacing_u1(footprint_id: &str, pads: &[&str]) -> PlannedChange {
+        PlannedChange::Replace {
+            kiid: "u1-kiid".to_string(),
+            reference: "U1".to_string(),
+            value: "part".to_string(),
+            old_footprint_id: "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm".to_string(),
+            footprint_id: footprint_id.to_string(),
+            symbol_path: "/U1-uuid".to_string(),
+            dnp: false,
+            pad_nets: pads
+                .iter()
+                .map(|pad| (pad.to_string(), format!("U1-{pad}")))
+                .collect(),
+            preserve: PreservedBoardState {
+                position: Point { x: 25.0, y: 30.0 },
+                rotation: 90.0,
+                layer: "B.Cu".to_string(),
+                locked: true,
+            },
+        }
+    }
+
+    #[test]
+    fn a_replaced_footprint_keeps_its_pose_side_lock_and_fields() {
+        use konnect_ipc::gen::kiapi;
+
+        let current = live_back_soic();
+        let before =
+            kiapi::board::types::FootprintInstance::decode(current.value.as_slice()).unwrap();
+        let part = prepare_footprint_source(include_str!(
+            "../../tests/fixtures/c_0603_1608metric_kicad10.kicad_mod"
+        ))
+        .unwrap();
+
+        let item = build_replaced_footprint(
+            &current,
+            &replacing_u1(STOCK_0603, &["1", "2"]),
+            &part,
+            &BTreeMap::from([("U1-1".to_string(), 4)]),
+        )
+        .unwrap();
+
+        let after = kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        assert_eq!(after.id, before.id, "replaced in place, same KIID");
+        assert_eq!(after.position, before.position);
+        assert_eq!(after.orientation, before.orientation);
+        assert_eq!(after.layer, kiapi::board::types::BoardLayer::BlBCu as i32);
+        assert_eq!(
+            after.locked,
+            kiapi::common::types::LockedState::LsLocked as i32
+        );
+        let definition = after.definition.as_ref().unwrap();
+        let id = definition.id.as_ref().unwrap();
+        assert_eq!(
+            format!("{}:{}", id.library_nickname, id.entry_name),
+            STOCK_0603
+        );
+        assert_eq!(
+            definition
+                .reference_field
+                .as_ref()
+                .unwrap()
+                .text
+                .as_ref()
+                .unwrap()
+                .text
+                .as_ref()
+                .unwrap()
+                .position,
+            Some(konnect_ipc::builders::vec2(26.0, 27.5)),
+            "the board's field placement is kept"
+        );
+        assert_eq!(field_text(&definition.reference_field), "U1");
+        assert_eq!(field_text(&after.value_field), "part");
+        assert_eq!(
+            board_symbol_path(after.symbol_path.as_ref()).as_deref(),
+            Some("/U1-uuid")
+        );
+
+        let pads = definition
+            .items
+            .iter()
+            .filter(|child| konnect_ipc::builders::any_is(child, "kiapi.board.types.Pad"))
+            .map(|child| kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pads.iter()
+                .map(|pad| pad.number.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2"],
+            "the old footprint's pads are gone"
+        );
+        assert_eq!(pads[0].net.as_ref().unwrap().name, "U1-1");
+        assert_eq!(
+            pads[0].net.as_ref().unwrap().code.as_ref().unwrap().value,
+            4
+        );
+        assert!(
+            pads[0]
+                .pad_stack
+                .as_ref()
+                .unwrap()
+                .layers
+                .contains(&(kiapi::board::types::BoardLayer::BlBCu as i32)),
+            "a pad on the back has back copper"
+        );
+        let fields = definition
+            .items
+            .iter()
+            .filter(|child| konnect_ipc::builders::any_is(child, "kiapi.board.types.Field"))
+            .map(|child| {
+                kiapi::board::types::Field::decode(child.value.as_slice())
+                    .unwrap()
+                    .name
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fields, ["MPN"], "an instance field survives");
+        assert_eq!(
+            footprint_shapes(std::iter::once(&item))["U1"]
+                .model_files
+                .len(),
+            1,
+            "the new library's 3D model replaces the old"
+        );
+        assert_eq!(
+            after.attributes.as_ref().unwrap().mounting_style(),
+            kiapi::board::types::FootprintMountingStyle::FmsSmd
+        );
+    }
+
+    #[test]
+    fn a_custom_pad_replaced_on_the_back_has_mirrored_primitives() {
+        use konnect_ipc::gen::kiapi;
+
+        let part = prepare_footprint_source(TEXAS_SOURCE).unwrap();
+        let item = build_replaced_footprint(
+            &live_back_soic(),
+            &replacing_u1(TEXAS_VQFN, &["1"]),
+            &part,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let footprint =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        let pad = footprint
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter(|child| konnect_ipc::builders::any_is(child, "kiapi.board.types.Pad"))
+            .map(|child| kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap())
+            .find(|pad| pad.number == "1")
+            .unwrap();
+        let copper = &pad.pad_stack.unwrap().copper_layers[0];
+        let Some(kiapi::common::types::graphic_shape::Geometry::Polygon(polygon)) = copper
+            .custom_shapes[0]
+            .shape
+            .as_ref()
+            .and_then(|shape| shape.geometry.clone())
+        else {
+            panic!("a polygon primitive");
+        };
+        assert_eq!(
+            polygon.polygons[0].outline.as_ref().unwrap().nodes[0].geometry,
+            Some(kiapi::common::types::poly_line_node::Geometry::Point(
+                konnect_ipc::builders::vec2(-0.4275, 0.09)
+            ))
+        );
+    }
+
+    #[test]
+    fn a_planned_replacement_builds_an_update_not_a_create() {
+        let item = live_back_soic();
+        let mut plan = plan_adding(vec![replacing_u1(STOCK_0603, &["1", "2"])]);
+        plan.counts = SyncCounts::default();
+        let snapshot = LiveSnapshot {
+            state: board_with(Vec::new()),
+            staging: StagingEvidence {
+                measured: true,
+                unavailable: Vec::new(),
+            },
+            items: BTreeMap::from([("u1-kiid".to_string(), item)]),
+            net_codes: BTreeMap::new(),
+            document: Default::default(),
+            pad_ids: BTreeMap::new(),
+            routed_copper: Vec::new(),
+            zones_on_board: false,
+        };
+        let prepared = BTreeMap::from([(STOCK_0603.to_string(), prepared_with_pads(&["1", "2"]))]);
+
+        let (creates, updates) = build_mutation_items(&plan, &prepared, &snapshot).unwrap();
+
+        assert!(creates.is_empty());
+        assert_eq!(updates.len(), 1);
+    }
+
+    // ─── Through the served dispatch ────────────────────────────────────────
+
+    /// What the board holds before the sync: U1, placed as `live_back_soic`
+    /// says, linked to the schematic symbol the export names.
+    fn hold_soic(served: &ServedSync) {
+        use konnect_ipc::gen::kiapi;
+        let item = live_back_soic();
+        let mut footprint =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        footprint.symbol_path = Some(kiapi::common::types::SheetPath {
+            path: vec![kiapi::common::types::Kiid {
+                value: "U1-uuid".to_string(),
+            }],
+            path_human_readable: String::new(),
+        });
+        served
+            .created
+            .lock()
+            .unwrap()
+            .push(konnect_ipc::builders::pack_any(
+                &footprint,
+                "kiapi.board.types.FootprintInstance",
+            ));
+    }
+
+    impl ServedSync {
+        /// A dry run with extra arguments, then the apply of its plan with the
+        /// same arguments.
+        async fn dry_run_and_apply_with(
+            &self,
+            netlist: &str,
+            extra: serde_json::Value,
+        ) -> (serde_json::Value, serde_json::Value) {
+            std::fs::write(&self.exported, netlist).unwrap();
+            let mut arguments = serde_json::json!({
+                "schematic": self.schematic.to_string_lossy(),
+                "board": self.board.to_string_lossy(),
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                arguments[key] = value.clone();
+            }
+            let (_, plan) = self.call(arguments.clone()).await;
+            if plan["status"] != "ready" {
+                return (plan, serde_json::Value::Null);
+            }
+            arguments["dry_run"] = serde_json::json!(false);
+            arguments["expected_plan_revision"] = plan["plan_revision"].clone();
+            let (is_error, applied) = self.call(arguments).await;
+            assert!(!is_error, "{applied:#}");
+            (plan, applied)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_footprint_is_replaced_in_one_apply_through_the_served_dispatch() {
+        use konnect_ipc::gen::kiapi;
+
+        let served = ServedSync::new().await;
+        hold_soic(&served);
+        let netlist = exported_netlist(&[("U1", STOCK_0603, &["1", "2"])]);
+
+        let (refused, _) = served
+            .dry_run_and_apply_with(&netlist, serde_json::json!({}))
+            .await;
+        assert_eq!(refused["status"], "conflict");
+        assert_eq!(refused["diagnostics"][0]["code"], "footprint_id_changed");
+        assert!(refused.get("replaced_footprints").is_none(), "{refused:#}");
+
+        let (plan, applied) = served
+            .dry_run_and_apply_with(
+                &netlist,
+                serde_json::json!({ "replace_changed_footprints": true }),
+            )
+            .await;
+        assert_eq!(plan["status"], "ready", "{plan:#}");
+        assert_eq!(applied["status"], "applied", "{applied:#}");
+        assert_eq!(applied["diagnostics"], serde_json::json!([]), "{applied:#}");
+        assert_eq!(applied["coverage"]["footprints_updated"]["applied"], 1);
+        assert_eq!(
+            applied["replaced_footprints"],
+            serde_json::json!([{
+                "reference": "U1",
+                "kiid": "u1-kiid",
+                "old_footprint_id": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+                "new_footprint_id": STOCK_0603,
+                "kept": {
+                    "position": { "x": 25.0, "y": 30.0 },
+                    "rotation": 90.0,
+                    "layer": "B.Cu",
+                    "locked": true
+                }
+            }])
+        );
+        let board = served.sent_footprints();
+        assert_eq!(board.len(), 1, "replaced, not added beside the old one");
+        let id = board[0].definition.as_ref().unwrap().id.clone().unwrap();
+        assert_eq!(
+            format!("{}:{}", id.library_nickname, id.entry_name),
+            STOCK_0603
+        );
+        assert_eq!(
+            board[0].layer,
+            kiapi::board::types::BoardLayer::BlBCu as i32
+        );
+    }
+
+    /// The stock VQFN #657 refused is placed, and the board it lands on holds
+    /// all eight custom pads with their primitives.
+    #[tokio::test]
+    async fn a_custom_pad_footprint_is_added_through_the_served_dispatch() {
+        use konnect_ipc::gen::kiapi::board::types::PadStackShape;
+
+        let served = ServedSync::new().await;
+        let applied = served
+            .apply(&exported_netlist(&[("U1", TEXAS_VQFN, &["1", "2"])]))
+            .await;
+
+        assert_eq!(applied["status"], "applied", "{applied:#}");
+        assert_eq!(applied["diagnostics"], serde_json::json!([]), "{applied:#}");
+        let sent = served.sent_footprints();
+        let custom = sent[0]
+            .definition
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|child| konnect_ipc::builders::any_is(child, "kiapi.board.types.Pad"))
+            .map(|child| {
+                konnect_ipc::gen::kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap()
+            })
+            .filter(|pad| {
+                pad.pad_stack.as_ref().unwrap().copper_layers[0].shape
+                    == PadStackShape::PssCustom as i32
+            })
+            .count();
+        assert_eq!(custom, 8);
+    }
+
+    /// A KiCad that kept the pads but dropped their primitives would leave
+    /// eight tiny anchors; the read-back says so.
+    #[test]
+    fn the_readback_names_custom_pads_that_lost_their_primitives() {
+        let part = prepare_footprint_source(TEXAS_SOURCE).unwrap();
+        let item = build_added_footprint(
+            &planned_add("U1", TEXAS_VQFN, &["1"]),
+            &part,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let sent = footprint_shapes(std::iter::once(&item));
+
+        let mut footprint =
+            konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(item.value.as_slice())
+                .unwrap();
+        for child in &mut footprint.definition.as_mut().unwrap().items {
+            if konnect_ipc::builders::any_is(child, "kiapi.board.types.Pad") {
+                let mut pad =
+                    konnect_ipc::gen::kiapi::board::types::Pad::decode(child.value.as_slice())
+                        .unwrap();
+                for layer in &mut pad.pad_stack.as_mut().unwrap().copper_layers {
+                    layer.custom_shapes.clear();
+                }
+                *child = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+            }
+        }
+        let stripped =
+            konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
+        let read = footprint_shapes(std::iter::once(&stripped));
+
+        assert_eq!(sent["U1"].custom_pads, 8);
+        assert_eq!(read["U1"].custom_pads, 0);
+        assert_ne!(sent["U1"], read["U1"]);
     }
 }

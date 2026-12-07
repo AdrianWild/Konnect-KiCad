@@ -201,6 +201,7 @@ mod tests {
                         "edit_schematic_component/properties/field_placements" |
                         "batch_edit_schematic_components/properties/edits/items/properties/fields" |
                         "copy_routing_pattern/properties/net_map" |
+                        "check_board_link/properties/net_aliases" |
                         "apply_template/properties/net_mappings"
                     ),
                         "unreviewed open input record: {path}"

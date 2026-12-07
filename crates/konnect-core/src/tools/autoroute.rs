@@ -124,6 +124,9 @@ pub(crate) struct ImportPlan {
     /// Nets the session routes that the board does not have, left out because
     /// `skip_unknown_nets` was set.
     pub unknown_nets_skipped: Vec<String>,
+    /// Nets with a wire end inside another net's pad or routing: a short, if
+    /// imported. A few mean the board changed since the DSN export.
+    pub nets_landing_on_other_nets: Vec<String>,
 }
 
 fn same(a: (f64, f64), b: (f64, f64)) -> bool {
@@ -345,7 +348,7 @@ pub(crate) fn plan_import(
         .collect::<BTreeSet<_>>();
     plan.nets_routed = routed_nets.len();
     plan.unknown_nets_skipped = plan_unknown_nets;
-    check_alignment(&mut plan, board)?;
+    check_alignment(&mut plan, board, mode)?;
 
     // Session items already on the board are not created a second time; in a
     // replace they are the routing that survives.
@@ -438,32 +441,38 @@ pub(crate) fn plan_import(
     Ok(plan)
 }
 
+/// A wire end and its layer; `None` for a via, which is on every layer.
+type WireEnd<'a> = ((f64, f64), Option<&'a str>);
+
 /// Does the routing land on the board's pads?
 ///
-/// Every net's routing should end on at least one pad of that net. When most
-/// nets touch none, the session belongs to another board or its coordinates
+/// Every net's routing should end on at least one pad of that net, or on that
+/// net's routing already on the board (a session that only extends existing
+/// tracks and vias). When most nets touch neither, or land on another net's
+/// pads or routing, the session belongs to another board or its coordinates
 /// were transformed differently, and nothing is imported. When only a few
 /// miss, those footprints probably moved after the export; the import goes
 /// ahead and names them.
-fn check_alignment(plan: &mut ImportPlan, board: &BoardRouting) -> Result<()> {
-    let mut endpoints: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
+fn check_alignment(plan: &mut ImportPlan, board: &BoardRouting, mode: ImportMode) -> Result<()> {
+    // Wire ends, with their layer; a via is on every layer.
+    let mut endpoints: BTreeMap<&str, Vec<WireEnd>> = BTreeMap::new();
     for track in &plan.tracks {
-        endpoints
-            .entry(&track.net)
-            .or_default()
-            .extend([track.from, track.to]);
+        endpoints.entry(&track.net).or_default().extend([
+            (track.from, Some(track.layer.as_str())),
+            (track.to, Some(track.layer.as_str())),
+        ]);
     }
     for arc in &plan.arcs {
-        endpoints
-            .entry(&arc.net)
-            .or_default()
-            .extend([arc.start, arc.end]);
+        endpoints.entry(&arc.net).or_default().extend([
+            (arc.start, Some(arc.layer.as_str())),
+            (arc.end, Some(arc.layer.as_str())),
+        ]);
     }
     for via in &plan.vias {
         endpoints
             .entry(&via.net)
             .or_default()
-            .push((via.x_mm, via.y_mm));
+            .push(((via.x_mm, via.y_mm), None));
     }
     let mut pads_by_net: BTreeMap<&str, Vec<&IpcPad>> = BTreeMap::new();
     for (_, pad) in &board.pads {
@@ -471,14 +480,27 @@ fn check_alignment(plan: &mut ImportPlan, board: &BoardRouting) -> Result<()> {
             pads_by_net.entry(&pad.net).or_default().push(pad);
         }
     }
+    let pad_copper = board
+        .pads
+        .iter()
+        .map(|(reference, pad)| (PadCopper::from_ipc(reference, pad), pad.shape.as_deref()))
+        .collect::<Vec<_>>();
+    let routing = existing_routing(board);
+    let session_nets = endpoints.keys().copied().collect::<BTreeSet<_>>();
     let mut checked = 0;
+    let mut crossed = Vec::new();
     for (net, points) in &endpoints {
-        let Some(pads) = pads_by_net.get(net) else {
+        let pads = pads_by_net.get(net);
+        let own_routing = routing
+            .iter()
+            .filter(|copper| copper.net == *net)
+            .collect::<Vec<_>>();
+        if pads.is_none() && own_routing.is_empty() {
             continue;
-        };
+        }
         checked += 1;
-        let touches = points.iter().any(|&(x, y)| {
-            pads.iter().any(|pad| {
+        let on_own_pad = |&((x, y), _): &WireEnd| {
+            pads.into_iter().flatten().any(|pad| {
                 let reach = pad
                     .size
                     .as_ref()
@@ -486,9 +508,40 @@ fn check_alignment(plan: &mut ImportPlan, board: &BoardRouting) -> Result<()> {
                     + SAME_POINT_MM;
                 (x - pad.x).hypot(y - pad.y) <= reach
             })
-        });
-        if !touches {
+        };
+        let on_own_routing = |&(point, layer): &WireEnd| {
+            own_routing
+                .iter()
+                .any(|copper| copper.reaches(point, layer, SAME_POINT_MM))
+        };
+        if !points
+            .iter()
+            .any(|end| on_own_pad(end) || on_own_routing(end))
+        {
             plan.nets_not_touching_a_pad.push((*net).to_string());
+            continue;
+        }
+        // A wire end inside another net's copper is a short. In a replace, the
+        // unlocked routing of the nets being replaced is about to go, so only
+        // routing that stays counts.
+        let lands_on_other_net = points.iter().any(|&(point, layer)| {
+            if on_own_pad(&(point, layer)) || on_own_routing(&(point, layer)) {
+                return false;
+            }
+            let in_other_pad = pad_copper.iter().any(|(copper, shape)| {
+                copper.net != *net && pad_contains(copper, *shape, point, layer)
+            });
+            let on_other_routing = routing.iter().any(|copper| {
+                copper.net != *net
+                    && !(mode == ImportMode::Replace
+                        && !copper.locked
+                        && session_nets.contains(copper.net))
+                    && copper.reaches(point, layer, -SAME_POINT_MM)
+            });
+            in_other_pad || on_other_routing
+        });
+        if lands_on_other_net {
+            crossed.push((*net).to_string());
         }
     }
     let missing = plan.nets_not_touching_a_pad.len();
@@ -499,7 +552,125 @@ fn check_alignment(plan: &mut ImportPlan, board: &BoardRouting) -> Result<()> {
              its coordinates do not match this one; nothing was imported"
         );
     }
+    if checked >= 3 && (missing + crossed.len()) * 2 > checked {
+        bail!(
+            "the session's routing does not fit this board: {} of {checked} routed nets end \
+             inside another net's pads or routing ({}){}. The session was routed for another \
+             board, or this board changed since the DSN export; nothing was imported",
+            crossed.len(),
+            crossed
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if missing > 0 {
+                format!(", and {missing} touch none of their own copper")
+            } else {
+                String::new()
+            }
+        );
+    }
+    plan.nets_landing_on_other_nets = crossed;
     Ok(())
+}
+
+/// A piece of routing already on the board, for the alignment check.
+struct ExistingCopper<'a> {
+    net: &'a str,
+    /// `None`: a via, on every layer.
+    layer: Option<&'a str>,
+    a: Point,
+    b: Point,
+    /// Half the track width, or the via radius.
+    radius: f64,
+    locked: bool,
+}
+
+impl ExistingCopper<'_> {
+    /// Is the point within the copper, grown by `margin` (negative: well inside)?
+    fn reaches(&self, point: Point, layer: Option<&str>, margin: f64) -> bool {
+        let same_layer = match (self.layer, layer) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            _ => true,
+        };
+        same_layer && distance_to_segment(point, self.a, self.b) <= self.radius + margin
+    }
+}
+
+/// The board's tracks, arcs (as short segments) and vias.
+fn existing_routing(board: &BoardRouting) -> Vec<ExistingCopper<'_>> {
+    let mut copper = Vec::new();
+    for track in &board.tracks {
+        copper.push(ExistingCopper {
+            net: &track.net_name,
+            layer: Some(&track.layer),
+            a: (track.start.x, track.start.y),
+            b: (track.end.x, track.end.y),
+            radius: track.width / 2.0,
+            locked: track.locked,
+        });
+    }
+    for arc in &board.arcs {
+        let points = flatten_arc(
+            (arc.start.x, arc.start.y),
+            (arc.mid.x, arc.mid.y),
+            (arc.end.x, arc.end.y),
+        );
+        for pair in points.windows(2) {
+            copper.push(ExistingCopper {
+                net: &arc.net_name,
+                layer: Some(&arc.layer),
+                a: pair[0],
+                b: pair[1],
+                radius: arc.width / 2.0,
+                locked: arc.locked,
+            });
+        }
+    }
+    for via in &board.vias {
+        let at = (via.position.x, via.position.y);
+        copper.push(ExistingCopper {
+            net: &via.net_name,
+            layer: None,
+            a: at,
+            b: at,
+            radius: via.diameter.unwrap_or(0.6) / 2.0,
+            locked: via.locked,
+        });
+    }
+    copper
+}
+
+/// Is the point surely inside the pad's copper? A rectangle is tested exactly;
+/// any other shape only within its inscribed circle, so a neighbour's wire end
+/// near a round pad's corner is never taken for a short.
+fn pad_contains(
+    copper: &PadCopper,
+    shape: Option<&str>,
+    point: Point,
+    layer: Option<&str>,
+) -> bool {
+    if layer.is_some_and(|layer| !copper.on_layer(layer)) {
+        return false;
+    }
+    let deep = SAME_POINT_MM;
+    match shape {
+        Some("rectangle" | "rect") => {
+            copper.half.0 > deep
+                && copper.half.1 > deep
+                && PadCopper {
+                    half: (copper.half.0 - deep, copper.half.1 - deep),
+                    ..copper.clone()
+                }
+                .distance(point)
+                    <= 0.0
+        }
+        _ => {
+            let radius = copper.half.0.min(copper.half.1) - deep;
+            (point.0 - copper.centre.0).hypot(point.1 - copper.centre.1) <= radius
+        }
+    }
 }
 
 // ─── export_board_dsn ───────────────────────────────────────────────────────
@@ -881,6 +1052,7 @@ async fn konnect_export(
     board: &std::path::Path,
     output: &std::path::Path,
     unrouted: &BTreeSet<String>,
+    edits: &crate::dsn_export::DsnEdits,
 ) -> Result<CallToolResult> {
     let name = board
         .file_stem()
@@ -911,6 +1083,18 @@ async fn konnect_export(
         Ok(dsn) => dsn,
         Err(error) => return Ok(CallToolResult::error(format!("{error:#}"))),
     };
+    // Konnect's writer exports no rule areas: every keepout it writes is a
+    // hole in the board, which must stay.
+    let mut edits = edits.clone();
+    let keepouts_not_written = std::mem::take(&mut edits.drop_keepouts);
+    let (dsn, edit_report) = match crate::dsn_export::edit_dsn(&dsn, &edits) {
+        Ok(edited) => edited,
+        Err(error) => {
+            return Ok(CallToolResult::error(format!(
+                "{error:#}; nothing was written"
+            )))
+        }
+    };
     if let Some(parent) = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -930,7 +1114,14 @@ async fn konnect_export(
             missing.join(", ")
         ));
     }
-    Ok(CallToolResult::json(&json!({
+    if keepouts_not_written {
+        warnings.push(
+            "keepouts 'drop': Konnect's writer exports no rule-area keepouts, so there were none \
+             to drop (board cutouts always stay)"
+                .to_string(),
+        );
+    }
+    let mut reply = json!({
         "dsn_path": output,
         "exporter": "Konnect (from KiCad's live board data)",
         "board_source": "live",
@@ -938,7 +1129,125 @@ async fn konnect_export(
         "left_unrouted": unrouted.iter().filter(|net| !missing.contains(net)).collect::<Vec<_>>(),
         "warnings": warnings,
         "next": "route_specctra_dsn, then import_specctra_session with the .ses it writes",
-    })))
+    });
+    add_edit_report(&mut reply, &edits, keepouts_not_written, edit_report);
+    Ok(CallToolResult::json(&reply))
+}
+
+/// Put what the DSN options changed into an export reply, and their warnings
+/// into its warnings. A reply without options stays as it always was.
+fn add_edit_report(
+    reply: &mut serde_json::Value,
+    edits: &crate::dsn_export::DsnEdits,
+    keepouts_requested: bool,
+    mut report: crate::dsn_export::DsnEditReport,
+) {
+    if edits.is_empty() && !keepouts_requested {
+        return;
+    }
+    if let Some(warnings) = reply["warnings"].as_array_mut() {
+        warnings.extend(report.warnings.drain(..).map(serde_json::Value::String));
+    }
+    reply["dsn_options"] = serde_json::to_value(&report).unwrap_or_default();
+    if edits.free_existing || !edits.protect_nets.is_empty() {
+        reply["import_hint"] = json!(
+            "Existing wiring the autorouter may rip up or was told to drop comes back changed; \
+             import the session in 'replace' mode for those nets (nets / exclude_nets on \
+             import_specctra_session split one session into add and replace calls)"
+        );
+    }
+}
+
+/// Read export_board_dsn's DSN options: planes, keepouts, protect_nets,
+/// free_existing, layer_rules. None given means no edits.
+fn parse_dsn_edits(
+    args: &serde_json::Value,
+) -> std::result::Result<crate::dsn_export::DsnEdits, CallToolResult> {
+    use crate::dsn_export::{DsnEdits, LayerRule, LayerRuleTarget};
+    let keep_or_drop = |field: &str| match args.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(value) => match value.as_str() {
+            Some("keep") => Ok(false),
+            Some("drop") => Ok(true),
+            _ => Err(invalid(field, "must be 'keep' or 'drop'")),
+        },
+    };
+    let mut edits = DsnEdits {
+        drop_planes: keep_or_drop("planes")?,
+        drop_keepouts: keep_or_drop("keepouts")?,
+        protect_nets: net_list(args, "protect_nets")?,
+        ..DsnEdits::default()
+    };
+    edits.free_existing = match args.get("free_existing") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid("free_existing", "must be true or false"))?,
+    };
+    let rules = match args.get("layer_rules") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(rules)) => rules.clone(),
+        Some(_) => return Err(invalid("layer_rules", "must be a list of rules")),
+    };
+    for rule in rules {
+        let text = |key: &str| {
+            rule.get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|t| !t.is_empty())
+        };
+        let target = match (text("net"), text("class")) {
+            (Some(net), None) => LayerRuleTarget::Net(net.to_string()),
+            (None, Some(class)) => LayerRuleTarget::Class(class.to_string()),
+            _ => {
+                return Err(invalid(
+                    "layer_rules",
+                    "each rule names exactly one of 'net' or 'class'",
+                ))
+            }
+        };
+        let allowed_layers = rule
+            .get("allowed_layers")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|layers| {
+                layers
+                    .iter()
+                    .map(|layer| layer.as_str().filter(|l| !l.is_empty()).map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|layers| !layers.is_empty())
+            .ok_or_else(|| {
+                invalid(
+                    "layer_rules",
+                    "each rule needs 'allowed_layers', a non-empty list of layer names",
+                )
+            })?;
+        edits.layer_rules.push(LayerRule {
+            target,
+            allowed_layers,
+        });
+    }
+    Ok(edits)
+}
+
+/// A list of net names from `args[field]`; absent means empty.
+fn net_list(
+    args: &serde_json::Value,
+    field: &str,
+) -> std::result::Result<BTreeSet<String>, CallToolResult> {
+    match args.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(BTreeSet::new()),
+        Some(serde_json::Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|net| !net.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| invalid(field, "must be a list of net names"))
+            })
+            .collect(),
+        Some(_) => Err(invalid(field, "must be a list of net names")),
+    }
 }
 
 pub(crate) async fn handle_export_board_dsn(
@@ -980,6 +1289,10 @@ pub(crate) async fn handle_export_board_dsn(
         }
         Some(_) => return Ok(invalid("unrouted_nets", "must be a list of net names")),
     };
+    let edits = match parse_dsn_edits(args) {
+        Ok(edits) => edits,
+        Err(refusal) => return Ok(refusal),
+    };
     let source = match BoardSource::from_args(args) {
         Ok(source) => source,
         Err(refusal) => return Ok(refusal),
@@ -989,9 +1302,9 @@ pub(crate) async fn handle_export_board_dsn(
     let python =
         kicad_python(&cli).filter(|python| python.components().count() == 1 || python.exists());
     match exporter {
-        "konnect" => return konnect_export(ctx, &board, &output, &skip_nets).await,
+        "konnect" => return konnect_export(ctx, &board, &output, &skip_nets, &edits).await,
         "auto" if python.is_none() => {
-            return konnect_export(ctx, &board, &output, &skip_nets).await
+            return konnect_export(ctx, &board, &output, &skip_nets, &edits).await
         }
         "auto" | "kicad" => {}
         other => {
@@ -1102,7 +1415,7 @@ pub(crate) async fn handle_export_board_dsn(
     match output_status.status.code() {
         Some(0) => {}
         Some(3) if exporter == "auto" => {
-            return konnect_export(ctx, &board, &output, &skip_nets).await;
+            return konnect_export(ctx, &board, &output, &skip_nets, &edits).await;
         }
         Some(3) => {
             return Ok(CallToolResult::error_kind(
@@ -1138,6 +1451,14 @@ pub(crate) async fn handle_export_board_dsn(
     let (dsn, dropped) = match drop_nets_from_dsn(&dsn, &skip_nets) {
         Ok(result) => result,
         Err(error) => return Ok(CallToolResult::error(format!("{error:#}"))),
+    };
+    let (dsn, edit_report) = match crate::dsn_export::edit_dsn(&dsn, &edits) {
+        Ok(edited) => edited,
+        Err(error) => {
+            return Ok(CallToolResult::error(format!(
+                "{error:#}; nothing was written"
+            )))
+        }
     };
     let missing = skip_nets
         .iter()
@@ -1181,7 +1502,7 @@ pub(crate) async fn handle_export_board_dsn(
             missing.join(", ")
         ));
     }
-    Ok(CallToolResult::json(&json!({
+    let mut reply = json!({
         "dsn_path": output,
         "exporter": "KiCad (pcbnew.ExportSpecctraDSN)",
         "board_source": origin,
@@ -1189,7 +1510,9 @@ pub(crate) async fn handle_export_board_dsn(
         "left_unrouted": dropped,
         "warnings": warnings,
         "next": "route_specctra_dsn, then import_specctra_session with the .ses it writes",
-    })))
+    });
+    add_edit_report(&mut reply, &edits, false, edit_report);
+    Ok(CallToolResult::json(&reply))
 }
 
 // ─── import_specctra_session ────────────────────────────────────────────────
@@ -1206,10 +1529,10 @@ fn invalid(field: &str, reason: impl Into<String>) -> CallToolResult {
 }
 
 #[derive(Debug)]
-struct ImportOutcome {
-    plan: ImportPlan,
-    created: usize,
-    deleted: usize,
+pub(crate) struct ImportOutcome {
+    pub(crate) plan: ImportPlan,
+    pub(crate) created: usize,
+    pub(crate) deleted: usize,
 }
 
 pub(crate) async fn handle_import_specctra_session(
@@ -1240,6 +1563,14 @@ pub(crate) async fn handle_import_specctra_session(
             }
         },
     };
+    let only_nets = match net_list(args, "nets") {
+        Ok(nets) => nets,
+        Err(refusal) => return Ok(refusal),
+    };
+    let excluded_nets = match net_list(args, "exclude_nets") {
+        Ok(nets) => nets,
+        Err(refusal) => return Ok(refusal),
+    };
     let dry_run = args["dry_run"].as_bool().unwrap_or(false);
     let options = ImportOptions {
         mode,
@@ -1261,13 +1592,16 @@ pub(crate) async fn handle_import_specctra_session(
             ))
         }
     };
-    let routes = match parse_session(&source) {
+    let mut routes = match parse_session(&source) {
         Ok(routes) => routes,
         Err(error) => return Ok(invalid("ses_path", format!("{error:#}"))),
     };
-    let new_items = routes.tracks.iter().filter(|track| !track.fixed).count()
-        + routes.arcs.iter().filter(|arc| !arc.fixed).count()
-        + routes.vias.iter().filter(|via| !via.fixed).count();
+    let count_new = |routes: &SessionRoutes| {
+        routes.tracks.iter().filter(|track| !track.fixed).count()
+            + routes.arcs.iter().filter(|arc| !arc.fixed).count()
+            + routes.vias.iter().filter(|via| !via.fixed).count()
+    };
+    let new_items = count_new(&routes);
     if new_items == 0 {
         return Ok(invalid(
             "ses_path",
@@ -1280,6 +1614,18 @@ pub(crate) async fn handle_import_specctra_session(
         "kept_routing_items": routes.fixed_wires_skipped + routes.fixed_vias_skipped,
         "placement_ignored_for_components": routes.placement_components,
     });
+    let selecting = !only_nets.is_empty() || !excluded_nets.is_empty();
+    let nets_not_in_session = select_session_nets(&mut routes, &only_nets, &excluded_nets);
+    if selecting && count_new(&routes) == 0 {
+        return Ok(invalid(
+            if only_nets.is_empty() {
+                "exclude_nets"
+            } else {
+                "nets"
+            },
+            "no new routing of the session is left on the chosen nets",
+        ));
+    }
 
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
         let layers = client.get_enabled_layers_with_names_in(document.clone())?;
@@ -1347,6 +1693,28 @@ pub(crate) async fn handle_import_specctra_session(
             plan.unknown_nets_skipped.join(", ")
         ));
     }
+    if !nets_not_in_session.is_empty() {
+        warnings.push(format!(
+            "nets / exclude_nets name net(s) the session does not route: {}",
+            nets_not_in_session.join(", ")
+        ));
+    }
+    if !plan.nets_landing_on_other_nets.is_empty() {
+        let names = &plan.nets_landing_on_other_nets;
+        warnings.push(format!(
+            "{} net(s) have a wire end inside another net's pad or routing, which shorts them, \
+             usually because the board changed after the DSN was exported: {}{}. Check with \
+             run_drc, or leave them out with exclude_nets",
+            names.len(),
+            names
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if names.len() > 10 { ", …" } else { "" }
+        ));
+    }
     if !plan.nets_not_touching_a_pad.is_empty() {
         let names = &plan.nets_not_touching_a_pad;
         warnings.push(format!(
@@ -1404,6 +1772,36 @@ pub(crate) async fn handle_import_specctra_session(
     })))
 }
 
+/// Keep only the session routing of `nets` (all nets when empty), minus
+/// `exclude`. Returns the named nets the session does not route at all.
+pub(crate) fn select_session_nets(
+    routes: &mut SessionRoutes,
+    nets: &BTreeSet<String>,
+    exclude: &BTreeSet<String>,
+) -> Vec<String> {
+    let routed = routes
+        .tracks
+        .iter()
+        .map(|track| &track.net)
+        .chain(routes.arcs.iter().map(|arc| &arc.net))
+        .chain(routes.vias.iter().map(|via| &via.net))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let not_routed = nets
+        .iter()
+        .chain(exclude)
+        .filter(|net| !routed.contains(*net))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let wanted = |net: &String| (nets.is_empty() || nets.contains(net)) && !exclude.contains(net);
+    routes.tracks.retain(|track| wanted(&track.net));
+    routes.arcs.retain(|arc| wanted(&arc.net));
+    routes.vias.retain(|via| wanted(&via.net));
+    not_routed
+}
+
 /// The board's minimum track width from its project file's design rules,
 /// where KiCad 10 keeps them.
 fn project_min_track_width(board: &std::path::Path) -> Option<f64> {
@@ -1415,7 +1813,7 @@ fn project_min_track_width(board: &std::path::Path) -> Option<f64> {
 }
 
 /// Make the planned changes in one commit, then prove them by readback.
-fn apply_plan(
+pub(crate) fn apply_plan(
     client: &konnect_ipc::client::KiCadIpcClient,
     document: konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
     snapshot: &BoardRouting,
@@ -2774,7 +3172,7 @@ mod dsn_edit_tests {
 mod plan_tests {
     use super::*;
     use crate::specctra_session::{SessionTrack, SessionVia, SessionViaPadstack};
-    use konnect_ipc::IpcVector2;
+    use konnect_ipc::{IpcVector2, IpcVia};
 
     fn opts(mode: ImportMode, via_drill_mm: Option<f64>) -> ImportOptions {
         ImportOptions {
@@ -3009,6 +3407,187 @@ mod plan_tests {
         assert_eq!(plan.tracks.len(), 4, "only the four new tracks are created");
         assert_eq!(plan.delete_ids, ["ripped"]);
         assert_eq!(plan.already_present, 1);
+    }
+
+    /// A session that only extends each net's existing routing, ending on
+    /// tracks and vias rather than pads, as a session from a DSN whose wiring
+    /// was stripped or protected looks.
+    fn board_with_stubs() -> (BoardRouting, SessionRoutes) {
+        let mut board = four_layer_board();
+        board.tracks = vec![
+            track("a-stub", "A", (0.0, 0.0), (3.0, 0.0), false),
+            track("b-stub", "B", (0.0, 5.0), (3.0, 5.0), false),
+        ];
+        board.vias = vec![IpcVia {
+            uuid: "c-via".into(),
+            net_name: "C".into(),
+            position: IpcVector2 { x: 4.0, y: 9.0 },
+            drill: Some(0.3),
+            diameter: Some(0.6),
+            via_type: "through".into(),
+            start_layer: "F.Cu".into(),
+            end_layer: "B.Cu".into(),
+            locked: false,
+        }];
+        let routes = SessionRoutes {
+            tracks: vec![
+                session_track("A", "F.Cu", (3.0, 0.0), (3.0, 2.0)),
+                session_track("B", "F.Cu", (1.5, 5.0), (1.5, 7.0)),
+                session_track("C", "In2.Cu", (4.0, 9.0), (6.0, 9.0)),
+            ],
+            ..SessionRoutes::default()
+        };
+        (board, routes)
+    }
+
+    #[test]
+    fn routing_that_ends_on_the_nets_existing_tracks_and_vias_is_accepted() {
+        let (board, routes) = board_with_stubs();
+        let plan = plan_import(&routes, &board, opts(ImportMode::Add, None)).unwrap();
+        assert_eq!(plan.tracks.len(), 3);
+        assert!(
+            plan.nets_not_touching_a_pad.is_empty(),
+            "{:?}",
+            plan.nets_not_touching_a_pad
+        );
+        assert!(plan.nets_landing_on_other_nets.is_empty());
+
+        // The same session moved off the stubs lands on nothing.
+        let mut lost = routes.clone();
+        for track in &mut lost.tracks {
+            track.x1_mm += 40.0;
+            track.x2_mm += 40.0;
+        }
+        let error = plan_import(&lost, &board, opts(ImportMode::Add, None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("does not land on this board's pads"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn routing_that_ends_on_another_nets_copper_is_refused_or_named() {
+        let (board, mut routes) = board_with_stubs();
+        // Each net reaches its own copper and runs on into the next net's pad.
+        routes.tracks = vec![
+            session_track("A", "F.Cu", (3.0, 0.0), (0.0, 5.0)),
+            session_track("B", "F.Cu", (3.0, 5.0), (10.0, 9.0)),
+            session_track("C", "F.Cu", (0.0, 9.0), (10.0, 0.0)),
+        ];
+        let error = plan_import(&routes, &board, opts(ImportMode::Add, None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("inside another net's pads or routing"),
+            "{error}"
+        );
+
+        // One of three: imported, and named.
+        routes.tracks[1] = session_track("B", "F.Cu", (3.0, 5.0), (3.0, 7.0));
+        routes.tracks[2] = session_track("C", "F.Cu", (0.0, 9.0), (2.0, 9.0));
+        let plan = plan_import(&routes, &board, opts(ImportMode::Add, None)).unwrap();
+        assert_eq!(plan.nets_landing_on_other_nets, ["A"]);
+    }
+
+    #[test]
+    fn landing_on_another_nets_track_counts_only_when_that_track_stays() {
+        let (mut board, mut routes) = board_with_stubs();
+        // Net B's old stub runs where net A's new wire ends.
+        board
+            .tracks
+            .push(track("b-old", "B", (3.0, 2.0), (6.0, 2.0), false));
+        routes
+            .tracks
+            .push(session_track("B", "F.Cu", (0.0, 5.0), (10.0, 5.0)));
+        let plan = plan_import(&routes, &board, opts(ImportMode::Add, None)).unwrap();
+        assert_eq!(
+            plan.nets_landing_on_other_nets,
+            ["A"],
+            "in add mode the old track stays"
+        );
+        let plan = plan_import(&routes, &board, opts(ImportMode::Replace, None)).unwrap();
+        assert!(
+            plan.nets_landing_on_other_nets.is_empty(),
+            "a replace removes B's old track first"
+        );
+    }
+
+    #[test]
+    fn a_wire_end_beside_a_round_pad_is_not_taken_for_a_short() {
+        let (_, mut pad) = pad("R9", "B", 0.0, 0.0);
+        pad.shape = Some("circle".into());
+        pad.size = Some(IpcVector2 { x: 1.7, y: 1.7 });
+        let copper = PadCopper::from_ipc("R9", &pad);
+        // In the corner of the pad's bounding square, outside the circle.
+        assert!(!pad_contains(
+            &copper,
+            Some("circle"),
+            (0.8, 0.8),
+            Some("F.Cu")
+        ));
+        assert!(pad_contains(
+            &copper,
+            Some("circle"),
+            (0.5, 0.0),
+            Some("F.Cu")
+        ));
+        assert!(
+            !pad_contains(&copper, Some("circle"), (0.5, 0.0), Some("B.Cu")),
+            "SMD: front only"
+        );
+        let (_, square) = self::pad("R8", "B", 0.0, 0.0);
+        let copper = PadCopper::from_ipc("R8", &square);
+        assert!(pad_contains(
+            &copper,
+            Some("rectangle"),
+            (0.45, 0.45),
+            Some("F.Cu")
+        ));
+        assert!(
+            !pad_contains(&copper, Some("rectangle"), (0.5, 0.45), Some("F.Cu")),
+            "the edge is not inside"
+        );
+    }
+
+    #[test]
+    fn nets_and_exclude_nets_choose_what_is_imported() {
+        let mut chosen = routes();
+        let missing = select_session_nets(
+            &mut chosen,
+            &["B".to_string(), "GHOST".to_string()].into_iter().collect(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(missing, ["GHOST"]);
+        assert!(chosen.tracks.iter().all(|track| track.net == "B"));
+        assert_eq!(chosen.tracks.len(), 2);
+        assert_eq!(chosen.vias.len(), 1);
+
+        let mut rest = routes();
+        select_session_nets(
+            &mut rest,
+            &BTreeSet::new(),
+            &["B".to_string()].into_iter().collect(),
+        );
+        assert!(rest.tracks.iter().all(|track| track.net != "B"));
+        assert!(rest.vias.is_empty());
+
+        // A replace of the chosen nets removes only their old routing.
+        let mut board = four_layer_board();
+        board.tracks = vec![
+            track("old-a", "A", (0.0, 0.0), (0.0, 3.0), false),
+            track("old-b", "B", (0.0, 5.0), (0.0, 7.0), false),
+        ];
+        let mut only_a = routes();
+        select_session_nets(
+            &mut only_a,
+            &["A".to_string()].into_iter().collect(),
+            &BTreeSet::new(),
+        );
+        let plan = plan_import(&only_a, &board, opts(ImportMode::Replace, None)).unwrap();
+        assert_eq!(plan.delete_ids, ["old-a"]);
+        assert_eq!(plan.nets_routed, 1);
     }
 
     #[test]

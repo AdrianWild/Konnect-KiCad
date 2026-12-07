@@ -2174,7 +2174,8 @@ pub fn tools() -> Vec<ToolDef> {
              kicad-cli's 3-D board render, not a layer plot -- there is no layer selection \
              (use export_svg for layer-aware 2-D output). Defaults to a top view; `side`, \
              `rotate`, `zoom` and `perspective` move the camera, e.g. side 'bottom' to inspect \
-             the back or rotate [-45, 0, 45] for an isometric view.",
+             the back or rotate [-45, 0, 45] for an isometric view. Renders the board as KiCad \
+             holds it when it is open (unsaved edits included), else the saved file.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2193,12 +2194,14 @@ pub fn tools() -> Vec<ToolDef> {
                     "preset": { "type": "string", "description": "Appearance preset: 'follow_pcb_editor', 'follow_plot_settings', or a user-defined preset name." },
                     "use_board_stackup_colors": { "type": "boolean", "default": false, "description": "Use the colours defined in the board stackup instead of the preset's." },
                     "variant": super::cli_ext::variant_schema(),
-                    "variables": super::cli_ext::variables_schema()
+                    "variables": super::cli_ext::variables_schema(),
+                    "board_source": crate::tools::board_source::board_source_schema()
                 },
                 "required": ["board"]
             }),
             |args, ctx| async move { handle_get_board_2d_view(args, ctx).await }
-        ),
+        )
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
     ];
     tools.push(super::placed_footprint_models::tool());
     tools
@@ -4021,21 +4024,63 @@ async fn handle_get_board_2d_view(
         Ok(flags) => flags,
         Err(error) => return Ok(error),
     };
+    let source = match crate::tools::board_source::BoardSource::from_args(args) {
+        Ok(source) => source,
+        Err(refusal) => return Ok(refusal),
+    };
+
+    // kicad-cli reads a file, so a board open in KiCad is rendered from KiCad's
+    // own copy of it, unsaved edits included, written beside the board so that
+    // 3D models found relative to the project still resolve. It is removed
+    // when the render is done.
+    use crate::tools::board_source::{read_board, BoardRead};
+    let live_copy = match read_board(ctx, &board_path, source, "render", |client, document| {
+        client.save_document_to_string_in(document)
+    })
+    .await?
+    {
+        BoardRead::Live(text) => {
+            let directory = board_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let mut copy = tempfile::Builder::new()
+                .prefix(".konnect-render-")
+                .suffix(".kicad_pcb")
+                .tempfile_in(directory)?;
+            std::io::Write::write_all(&mut copy, text.as_bytes())?;
+            Some(copy)
+        }
+        BoardRead::Saved(_) => None,
+        BoardRead::Refused(refusal) => return Ok(refusal),
+    };
+    let rendered_board = live_copy
+        .as_ref()
+        .map_or(board_path.clone(), |copy| copy.path().to_path_buf());
 
     // Render into a private scratch directory: a fixed name beside the board
     // could overwrite a user's file, and a stale one could be read back as if
     // this call had produced it.
     let scratch = tempfile::tempdir()?;
     let tmp = scratch.path().join("render.png");
-    super::cli_ext::render_pcb(
+    let rendered = super::cli_ext::render_pcb(
         &ctx.config.kicad_cli,
-        &board_path,
+        &rendered_board,
         &tmp,
         width,
         height,
         &flags,
     )
-    .await?;
+    .await;
+    // kicad-cli writes project files beside a board it opens; the temporary
+    // copy's are removed with it.
+    if let Some(copy) = &live_copy {
+        for extension in ["kicad_prl", "kicad_pro"] {
+            let _ = std::fs::remove_file(copy.path().with_extension(extension));
+        }
+    }
+    drop(live_copy);
+    rendered?;
     let bytes = tokio::fs::read(&tmp).await?;
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
