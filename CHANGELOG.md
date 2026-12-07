@@ -4,6 +4,25 @@ Releases are versioned by date, `YYYY.M.D`
 (see [Versioning](docs/TESTING_AND_RELEASE.md#versioning)). Argument-level
 compatibility notes are in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
+## Unreleased
+
+### Changed
+
+- `route_board_native` couples more of each differential pair: via-pair
+  sites shaped by the direction of travel, short legs routed as coupled
+  doglegs instead of two separate tracks, and, after the rest of the board
+  is routed, pairs and channels that include a leg routed as single nets are
+  re-measured and length-matched again. Each leg's `twisted` now follows
+  `audit_diff_pair_order`; the launch directions used are in `launch`.
+
+| snowCrash, 25 pair legs | Time | Left open | Legs coupled / direct / single nets | Worst pair skew | Worst channel skew |
+|---|---|---|---|---|---|
+| 2026.12.6 | 7.7 s | 0 | 11 / 6 / 8 | 3.03 mm | 3.05 mm |
+| This release | 8.2 s | 0 | 15 / 2 / 8 | 1.01 mm | 0.51 mm |
+
+Rip-up and retry between pair legs, and a second leg ordering, were tried
+and gave no gain on this board; they are not used.
+
 ## 2026.12.6
 
 Fixes and new tools for gaps met while designing a 4-board project, and

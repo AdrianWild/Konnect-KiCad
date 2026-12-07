@@ -8,7 +8,7 @@
 //! states at once (the copper already connected) to any of many target states
 //! (the next pad group), so it also finds T-junctions onto existing route.
 
-use super::grid::{CellIndex, Grid, Occupancy};
+use super::grid::{direction_plane, CellIndex, Grid, Occupancy, DIRECTION_CLASS};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -67,6 +67,10 @@ pub(crate) struct CostModel {
     /// Straight moves needed between two turns (0: any). A coupled pair
     /// turning too tightly would bring its lines back against each other.
     pub turn_straight_moves: u32,
+    /// Check a via against the occupancy's directional via-site planes of
+    /// this kind (for the direction travelled into it) instead of the via
+    /// plane.
+    pub via_sites: Option<usize>,
 }
 
 impl CostModel {
@@ -86,6 +90,7 @@ impl CostModel {
             target_direction: None,
             via_straight_moves: 0,
             turn_straight_moves: 0,
+            via_sites: None,
         }
     }
 }
@@ -372,7 +377,14 @@ impl Search {
             };
             if grid.layers > 1 && via_allowed {
                 let via = via_base + cell;
-                if occupancy.fixed[via] != 0 {
+                let site_taken = match costs.via_sites {
+                    Some(kind) if arrived < 8 => {
+                        let plane = direction_plane(kind, DIRECTION_CLASS[arrived as usize]);
+                        occupancy.directional[plane * cells + cell] != 0
+                    }
+                    _ => occupancy.fixed[via] != 0,
+                };
+                if site_taken {
                     continue;
                 }
                 let present = occupancy.present[via] as u32;

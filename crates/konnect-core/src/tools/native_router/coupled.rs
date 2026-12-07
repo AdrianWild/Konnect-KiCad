@@ -92,6 +92,9 @@ pub(crate) enum Join {
 pub(crate) struct LineCopper {
     pub pieces: Vec<(usize, Vec<Point>)>,
     pub vias: Vec<Point>,
+    /// Where the line itself starts and ends: the ends of its fan-outs
+    /// away from the pads.
+    pub ends: [Point; 2],
 }
 
 #[cfg(test)]
@@ -289,6 +292,27 @@ pub(crate) fn fan_out(pad: Point, start: Point, exit: Point) -> Vec<Point> {
     }
 }
 
+/// The polyline from (`keep_after`) or up to a point on it; `None` when
+/// the point is not on it.
+pub(crate) fn cut_at(points: &[Point], at: Point, keep_after: bool) -> Option<Vec<Point>> {
+    for i in 0..points.len().saturating_sub(1) {
+        if crate::tools::autoroute::distance_to_segment(at, points[i], points[i + 1]) < 1e-6 {
+            return Some(if keep_after {
+                std::iter::once(at)
+                    .chain(points[i + 1..].iter().copied())
+                    .collect()
+            } else {
+                points[..=i]
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(at))
+                    .collect()
+            });
+        }
+    }
+    None
+}
+
 /// Which line of the pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Line {
@@ -413,6 +437,7 @@ pub(crate) fn split_pair(
             let last = *body.last().ok_or_else(too_short)?;
             let mut points = Vec::new();
             if r == 0 {
+                copper.ends[0] = first;
                 let mut fan = fan_out(prefix[0], first, exits[0]);
                 fan.pop();
                 points.extend(fan);
@@ -421,6 +446,7 @@ pub(crate) fn split_pair(
             }
             points.extend(body);
             if r + 1 == runs.len() {
+                copper.ends[1] = last;
                 let mut fan = fan_out(suffix[0], last, exits[1]);
                 fan.reverse();
                 points.extend(fan.into_iter().skip(1));
@@ -518,6 +544,20 @@ mod tests {
                 "piece {i} runs backwards: {inner:?}"
             );
         }
+    }
+
+    #[test]
+    fn cuts_a_polyline_at_a_point_on_it() {
+        let line = vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)];
+        assert_eq!(
+            cut_at(&line, (1.0, 0.5), true).unwrap(),
+            vec![(1.0, 0.5), (1.0, 1.0)]
+        );
+        assert_eq!(
+            cut_at(&line, (0.5, 0.0), false).unwrap(),
+            vec![(0.0, 0.0), (0.5, 0.0)]
+        );
+        assert!(cut_at(&line, (3.0, 3.0), true).is_none());
     }
 
     #[test]

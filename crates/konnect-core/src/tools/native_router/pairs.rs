@@ -25,12 +25,12 @@
 
 use super::check;
 use super::coupled::{cross, split_pair, unit, Join, PairShape};
-use super::grid::{normalise, CellIndex, Grid, Occupancy};
-use super::model::{Board, Shape};
-use super::pair_tuning::{self, LineTracks, RoutedLeg};
+use super::grid::{self, normalise, CellIndex, Grid, Occupancy};
+use super::model::{BBox, Board, Shape};
+use super::pair_tuning::{self, LegKind, LineTracks, RoutedLeg};
 use super::planner::{self, cell_box, window_around, NewTrack, NewVia, Prepared, Rules, Settings};
 use super::search::{CostModel, Search, Window, DIRECTIONS};
-use crate::tools::autoroute::Point;
+use crate::tools::autoroute::{distance_to_segment, segment_to_segment, Point};
 use crate::tools::diff_pair_order::{self, NetPad, Outlines};
 use konnect_sexp::board::PcbConnectivityIndex;
 use serde_json::{json, Value};
@@ -61,6 +61,25 @@ pub(crate) struct PairSettings {
     pub max_skew: f64,
     /// Width of each line in mm; `None` uses the track width.
     pub width: Option<f64>,
+    /// Lay short legs out as a coupled dogleg pair before trying the
+    /// search or two direct tracks.
+    pub dogleg_short: bool,
+    /// Rip up the pair legs in a failed leg's way and retry, as a
+    /// transaction.
+    pub rip_up: bool,
+    /// Via-pair sites shaped by the direction of travel (a capsule across
+    /// or along the pair) rather than a disc that fits every direction.
+    pub directional_sites: bool,
+    /// Leg orders tried in parallel (1 or 2).
+    pub orderings: usize,
+    /// Keep a coupled leg whose fan-outs at one end break a rule, without
+    /// them: the single-net router then connects those pads. Off by
+    /// default: on snowCrash it saves two legs but pushes others into
+    /// fallback, worsening the worst pair skew (1.0 to 5.6 mm).
+    pub open_fan_outs: bool,
+    /// After the single-net stage, lengthen lines of channels and pairs
+    /// that include a fallback leg, measured on the final copper.
+    pub retune: bool,
 }
 
 impl PairSettings {
@@ -72,6 +91,12 @@ impl PairSettings {
             via_gap: 0.1,
             max_skew: 0.5,
             width: None,
+            dogleg_short: true,
+            directional_sites: true,
+            rip_up: false,
+            orderings: 1,
+            open_fan_outs: false,
+            retune: true,
         }
     }
 }
@@ -116,6 +141,9 @@ pub(crate) struct PairLeg {
     pub n_net: String,
     pub from: LegEnd,
     pub to: LegEnd,
+    /// `diff_pair_order`'s verdict: P and N swap sides between the two
+    /// sites, judged by the way the parts face.
+    pub twisted: bool,
 }
 
 /// The pairs to route and their legs.
@@ -229,12 +257,17 @@ pub(crate) fn plan_pairs(
         else {
             continue;
         };
+        let twisted = report.twisted.iter().any(|t| {
+            t["from"]["p_pin"].as_str() == Some(&leg.from_pins[0])
+                && t["to"]["p_pin"].as_str() == Some(&leg.to_pins[0])
+        });
         legs.push(PairLeg {
             pair: leg.pair,
             p_net: leg.p_net.clone(),
             n_net: leg.n_net.clone(),
             from,
             to,
+            twisted,
         });
     }
     Ok(PairPlan {
@@ -325,6 +358,10 @@ fn launch(
     let keep = (LAUNCH_LENGTH_MM / cell_length).ceil() as usize;
     let out = direction_vector(direction);
     let mut cells = Vec::new();
+    // The shortest free stretch worth starting from: the straight run the
+    // pair needs before it may turn, and a little more.
+    let enough = (((END_STRAIGHT_MM + 0.2) / cell_length).ceil() as usize).min(keep);
+    let mut best: Vec<CellIndex> = Vec::new();
     for j in 0..search + keep as i64 {
         let (x, y) = (x0 as i64 + j * dx as i64, y0 as i64 + j * dy as i64);
         if x < 0 || y < 0 || x as usize >= grid.nx || y as usize >= grid.ny {
@@ -340,9 +377,23 @@ fn launch(
             if cells.len() >= keep {
                 break;
             }
-        } else if !cells.is_empty() || j >= search {
+        } else if cells.len() >= enough {
             break;
+        } else if j >= search {
+            // Only a pocket too short to start coupling in: keep it if
+            // nothing better lies further out.
+            break;
+        } else {
+            // A pocket between parts too short for the pair to leave from
+            // (the fan-outs run on through it): look further out.
+            if cells.len() > best.len() {
+                best = std::mem::take(&mut cells);
+            }
+            cells.clear();
         }
+    }
+    if cells.len() < best.len() {
+        cells = best;
     }
     (!cells.is_empty()).then_some(Launch {
         plane,
@@ -379,34 +430,104 @@ fn launch_distance(board: &Board, end: &LegEnd, direction: u8, shape: &PairShape
         .fold(0.0, f64::max)
 }
 
+/// The kinds of via site a pair can drop through.
+const SIDE_BY_SIDE: usize = 0;
+const CROSSOVER: usize = 1;
+
+/// The unit direction of a direction class (see `grid::DIRECTION_CLASS`).
+fn class_direction(class: usize) -> Point {
+    use std::f64::consts::FRAC_1_SQRT_2 as R;
+    match class {
+        0 => (1.0, 0.0),
+        1 => (0.0, 1.0),
+        2 => (R, R),
+        _ => (R, -R),
+    }
+}
+
+/// Where a via pair's copper and drills lie, for one kind and one direction
+/// of travel: around a segment through the site's centre along `axis`.
+/// A side-by-side pair has its two vias across the travel; a crossover has
+/// them in line, with the lines swinging out round them, all within
+/// `copper_radius` of the segment.
+#[derive(Debug, Clone, Copy)]
+struct ViaSite {
+    axis: Point,
+    copper_half: f64,
+    copper_radius: f64,
+    drill_half: f64,
+    drill_radius: f64,
+}
+
+/// The eight via sites: side by side, then crossover, each for the four
+/// direction classes, indexed by `grid::direction_plane`.
+///
+/// With `directional` false every site is a disc round its centre that
+/// holds all of its copper whatever the direction (the pair stage's first
+/// version), kept for comparison.
+fn via_sites(shape: &PairShape, drill: f64, directional: bool) -> [ViaSite; 8] {
+    let a = shape.via_pitch / 2.0;
+    let w = shape.via_keep();
+    std::array::from_fn(|k| {
+        let d = class_direction(k % 4);
+        match (directional, k / 4 == SIDE_BY_SIDE) {
+            (true, true) => ViaSite {
+                axis: (-d.1, d.0),
+                copper_half: a,
+                copper_radius: shape.via_size / 2.0,
+                drill_half: a,
+                drill_radius: drill / 2.0,
+            },
+            (true, false) => ViaSite {
+                axis: d,
+                copper_half: a + w,
+                copper_radius: w + shape.track / 2.0,
+                drill_half: a,
+                drill_radius: drill / 2.0,
+            },
+            (false, side_by_side) => ViaSite {
+                axis: d,
+                copper_half: 0.0,
+                copper_radius: if side_by_side {
+                    shape.via_pair_reach()
+                } else {
+                    shape.crossover_reach()
+                },
+                drill_half: 0.0,
+                drill_radius: a + drill / 2.0,
+            },
+        }
+    })
+}
+
+/// Grow a box by a margin.
+fn grown(b: BBox, margin: f64) -> BBox {
+    (b.0 - margin, b.1 - margin, b.2 + margin, b.3 + margin)
+}
+
+/// Box of a segment.
+fn segment_box(a: Point, b: Point) -> BBox {
+    (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+}
+
 /// A grid for the pair's fat centre line: obstacles grown for the fat track
-/// on the routing layers and for a via pair (or a crossover) on the via
-/// plane. Routed pair copper is added to it as it is routed.
+/// on the routing layers, and on eight directional planes, the cells where a
+/// via pair of each kind, for each direction of travel, would come too close
+/// to something. Routed pair copper is added to it as it is routed.
 struct FatMap<'b> {
     prep: Prepared<'b>,
     occupancy: Occupancy,
     fat_half: f64,
-    /// Radius of the via pair (or crossover) footprint.
-    reach: f64,
-    /// Radius of the drilled part of that footprint, for hole to hole.
-    drill_reach: f64,
+    sites: [ViaSite; 8],
     rules: Rules,
 }
 
 impl<'b> FatMap<'b> {
-    fn new(
-        board: &'b Board,
-        settings: &Settings,
-        shape: &PairShape,
-        reach: f64,
-    ) -> Result<Self, String> {
+    fn new(board: &'b Board, settings: &Settings, shape: &PairShape) -> Result<Self, String> {
         let rules = settings.rules;
-        let drill_reach = shape.via_pitch / 2.0 + rules.via_drill / 2.0;
         let fat = Settings {
             rules: Rules {
                 track: 2.0 * shape.fat_half(),
-                via_size: 2.0 * reach,
-                via_drill: 2.0 * drill_reach,
                 ..rules
             },
             nets: BTreeSet::new(),
@@ -417,23 +538,169 @@ impl<'b> FatMap<'b> {
         };
         let prep = planner::prepare(board, &fat)?;
         let occupancy = prep.base.clone();
-        Ok(Self {
+        let mut map = Self {
             prep,
             occupancy,
             fat_half: shape.fat_half(),
-            reach,
-            drill_reach,
+            sites: via_sites(shape, rules.via_drill, settings.pairs.directional_sites),
             rules,
-        })
+        };
+        let cells = map.prep.grid.cells();
+        // The board's obstacles on each directional plane, a thread each.
+        let planes: Vec<Vec<CellIndex>> = std::thread::scope(|scope| {
+            let map = &map;
+            let handles: Vec<_> = (0..8)
+                .map(|k| scope.spawn(move || map.board_sites(board, k)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("a site thread panicked"))
+                .collect()
+        });
+        map.occupancy.directional = vec![0; 8 * cells];
+        for plane in planes {
+            map.occupancy.add_directional(&plane);
+        }
+        Ok(map)
     }
 
-    /// Cells where a fat centre line or a via pair centre would come too
-    /// close to some copper.
-    fn footprint(&self, board: &Board, tracks: &[NewTrack], vias: &[NewVia]) -> Vec<CellIndex> {
+    /// Append the cells of directional plane `k` whose via site comes
+    /// closer than `extra` to something (`distance` from a segment to it):
+    /// the site's copper when `drill` is false, else its drills.
+    fn cover_site(
+        &self,
+        k: usize,
+        bbox: BBox,
+        extra: f64,
+        drill: bool,
+        distance: impl Fn(Point, Point) -> f64,
+        out: &mut Vec<CellIndex>,
+    ) {
+        let site = &self.sites[k];
+        let (half, radius) = if drill {
+            (site.drill_half, site.drill_radius)
+        } else {
+            (site.copper_half, site.copper_radius)
+        };
+        let (ax, ay) = (site.axis.0 * half, site.axis.1 * half);
+        self.prep.grid.cover(
+            k,
+            grown(bbox, half),
+            radius + extra,
+            |p| distance((p.0 - ax, p.1 - ay), (p.0 + ax, p.1 + ay)),
+            out,
+        );
+    }
+
+    /// The board's obstacles on directional plane `k`.
+    fn board_sites(&self, board: &Board, k: usize) -> Vec<CellIndex> {
+        let r = &self.rules;
+        let mut out = Vec::new();
+        for pad in board.pads.iter().filter(|p| p.layers != 0) {
+            self.cover_site(
+                k,
+                pad.shape.bbox(),
+                r.clearance,
+                false,
+                |a, b| pad.shape.segment_distance(a, b),
+                &mut out,
+            );
+        }
+        for hole in &board.holes {
+            let copper = if hole.npth {
+                r.edge_clearance
+            } else {
+                r.hole_clearance
+            };
+            let distance = |a, b| hole.shape.segment_distance(a, b);
+            self.cover_site(k, hole.shape.bbox(), copper, false, distance, &mut out);
+            self.cover_site(
+                k,
+                hole.shape.bbox(),
+                r.hole_to_hole,
+                true,
+                distance,
+                &mut out,
+            );
+        }
+        for track in &board.tracks {
+            let distance = |a, b| segment_to_segment(a, b, track.start, track.end);
+            let bbox = segment_box(track.start, track.end);
+            self.cover_site(
+                k,
+                bbox,
+                r.clearance + track.width / 2.0,
+                false,
+                distance,
+                &mut out,
+            );
+        }
+        for via in &board.vias {
+            let distance = |a, b| distance_to_segment(via.at, a, b);
+            let bbox = segment_box(via.at, via.at);
+            self.cover_site(
+                k,
+                bbox,
+                r.clearance + via.size / 2.0,
+                false,
+                distance,
+                &mut out,
+            );
+            self.cover_site(
+                k,
+                bbox,
+                r.hole_to_hole + via.drill / 2.0,
+                true,
+                distance,
+                &mut out,
+            );
+        }
+        for &(a, b) in &board.edges {
+            // In pieces of at most a millimetre, so a long edge does not scan
+            // its whole box.
+            let pieces = ((a.0 - b.0).hypot(a.1 - b.1)).ceil().max(1.0) as usize;
+            for piece in 0..pieces {
+                let t0 = piece as f64 / pieces as f64;
+                let t1 = (piece + 1) as f64 / pieces as f64;
+                let p = (a.0 + t0 * (b.0 - a.0), a.1 + t0 * (b.1 - a.1));
+                let q = (a.0 + t1 * (b.0 - a.0), a.1 + t1 * (b.1 - a.1));
+                let distance = |s, e| segment_to_segment(s, e, p, q);
+                self.cover_site(
+                    k,
+                    segment_box(p, q),
+                    r.edge_clearance,
+                    false,
+                    distance,
+                    &mut out,
+                );
+            }
+        }
+        for keepout in board.keepouts.iter().filter(|k| k.no_vias) {
+            self.cover_site(
+                k,
+                keepout.bbox,
+                0.0,
+                false,
+                |a, b| keepout.segment_distance(a, b),
+                &mut out,
+            );
+        }
+        out
+    }
+
+    /// Cells where a fat centre line or a via pair site would come too
+    /// close to some copper: on the routing planes, and on the directional
+    /// planes.
+    fn footprint(
+        &self,
+        board: &Board,
+        tracks: &[NewTrack],
+        vias: &[NewVia],
+    ) -> (Vec<CellIndex>, Vec<CellIndex>) {
         let grid = &self.prep.grid;
         let c = self.rules.clearance;
-        let via_plane = grid.via_plane();
         let mut cells = Vec::new();
+        let mut sites = Vec::new();
         for track in tracks {
             let half = track.width / 2.0;
             if let Some(plane) = board
@@ -448,13 +715,17 @@ impl<'b> FatMap<'b> {
                     &mut cells,
                 );
             }
-            grid.cover_segment(
-                via_plane,
-                track.start,
-                track.end,
-                c + self.reach + half,
-                &mut cells,
-            );
+            let distance = |a, b| segment_to_segment(a, b, track.start, track.end);
+            for k in 0..8 {
+                self.cover_site(
+                    k,
+                    segment_box(track.start, track.end),
+                    c + half,
+                    false,
+                    distance,
+                    &mut sites,
+                );
+            }
         }
         for via in vias {
             let dot = Shape::circle(via.at, 0.0);
@@ -462,44 +733,62 @@ impl<'b> FatMap<'b> {
             for plane in 0..grid.layers {
                 grid.cover_shape(plane, &dot, c + self.fat_half + radius, &mut cells);
             }
-            let reach = (c + self.reach + radius)
-                .max(self.rules.hole_to_hole + self.drill_reach + via.drill / 2.0);
-            grid.cover_shape(via_plane, &dot, reach, &mut cells);
+            let distance = |a, b| distance_to_segment(via.at, a, b);
+            let bbox = segment_box(via.at, via.at);
+            for k in 0..8 {
+                self.cover_site(k, bbox, c + radius, false, distance, &mut sites);
+                self.cover_site(
+                    k,
+                    bbox,
+                    self.rules.hole_to_hole + via.drill / 2.0,
+                    true,
+                    distance,
+                    &mut sites,
+                );
+            }
         }
         normalise(&mut cells);
-        cells
+        normalise(&mut sites);
+        (cells, sites)
     }
 
     /// Cells a launch keeps for itself: where another fat line or via pair
     /// would come too close to a fat line along it.
-    fn launch_footprint(&self, launch: &Launch) -> Vec<CellIndex> {
+    fn launch_footprint(&self, launch: &Launch) -> (Vec<CellIndex>, Vec<CellIndex>) {
         let grid = &self.prep.grid;
         let c = self.rules.clearance;
         let (Some(&first), Some(&last)) = (launch.cells.first(), launch.cells.last()) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let (a, b) = (grid.centre_of(first), grid.centre_of(last));
         let mut cells = Vec::new();
         grid.cover_segment(launch.plane, a, b, c + 2.0 * self.fat_half, &mut cells);
-        grid.cover_segment(
-            grid.via_plane(),
-            a,
-            b,
-            c + self.fat_half + self.reach,
-            &mut cells,
-        );
+        let mut sites = Vec::new();
+        for k in 0..8 {
+            self.cover_site(
+                k,
+                segment_box(a, b),
+                c + self.fat_half,
+                false,
+                |s, e| segment_to_segment(s, e, a, b),
+                &mut sites,
+            );
+        }
         normalise(&mut cells);
-        cells
+        normalise(&mut sites);
+        (cells, sites)
     }
-}
 
-/// Why a leg was not routed coupled, or what it got.
-#[derive(Debug, Clone)]
-struct LegOutcome {
-    leg: usize,
-    routed: Option<RoutedLeg>,
-    twisted: bool,
-    reason: Option<String>,
+    /// Count (or stop counting) cells on both kinds of plane.
+    fn apply(&mut self, cells: &(Vec<CellIndex>, Vec<CellIndex>), add: bool) {
+        if add {
+            self.occupancy.add_fixed(&cells.0);
+            self.occupancy.add_directional(&cells.1);
+        } else {
+            self.occupancy.remove_fixed(&cells.0);
+            self.occupancy.remove_directional(&cells.1);
+        }
+    }
 }
 
 /// Everything the pair stage produced.
@@ -507,6 +796,9 @@ pub(crate) struct PairOutcome {
     pub tracks: Vec<NewTrack>,
     pub vias: Vec<NewVia>,
     pub report: Value,
+    /// Pairs (indices into the plan's pairs) with a leg left to the
+    /// single-net router.
+    pub fallback_pairs: Vec<usize>,
 }
 
 /// The first routing plane both pads of a site have copper on.
@@ -578,6 +870,9 @@ fn route_leg(
     // the pair back no closer than a fat track's width and a clearance.
     let u_turn = (2.0 * shape.fat_half() + shape.clearance) / (1.0 + std::f64::consts::SQRT_2);
     costs.turn_straight_moves = (u_turn / grid.step).ceil() as u32;
+    // Via pairs are checked against the site of their kind for the
+    // direction they are entered in.
+    costs.via_sites = Some(if twisted { CROSSOVER } else { SIDE_BY_SIDE });
     let (Some(source_box), Some(target_box)) = (cell_box(grid, sources), cell_box(grid, targets))
     else {
         return Err("no launch".into());
@@ -733,6 +1028,7 @@ fn route_leg(
             .map(|(run, points)| (layer_of(*run), points.clone()))
             .collect(),
         vias: copper.vias.clone(),
+        ends: Some(copper.ends),
     };
     Ok(RoutedLeg {
         pair: leg.pair,
@@ -745,7 +1041,8 @@ fn route_leg(
             .map(|r| super::coupled::polyline_length(r))
             .sum(),
         width: shape.track,
-        direct: false,
+        kind: LegKind::Coupled,
+        open_ends: [false; 2],
     })
 }
 
@@ -785,6 +1082,12 @@ fn dive(
         let (x, y) = grid.nearest(p)?;
         Some(grid.index(plane, x, y) as usize)
     };
+    // The directional site plane of a kind for the piece's direction.
+    let site_plane = |kind: usize, i: usize| {
+        let (dx, dy) = step(i);
+        let direction = nearest_direction((dx, dy));
+        grid::direction_plane(kind, grid::DIRECTION_CLASS[direction as usize])
+    };
     for (s, e) in pieces {
         if e - s < needed {
             break;
@@ -795,9 +1098,12 @@ fn dive(
         for other in (0..grid.layers).filter(|&p| p != plane) {
             let free = (down..=up)
                 .all(|i| cell_of(run[i], other).is_some_and(|c| map.occupancy.fixed[c] == 0))
-                && [down, up].iter().all(|&i| {
-                    cell_of(run[i], grid.via_plane()).is_some_and(|c| map.occupancy.fixed[c] == 0)
-                });
+                && [(down, CROSSOVER), (up, SIDE_BY_SIDE)]
+                    .iter()
+                    .all(|&(i, kind)| {
+                        cell_of(run[i], site_plane(kind, i.min(run.len() - 2)))
+                            .is_some_and(|c| map.occupancy.directional[c] == 0)
+                    });
             if free {
                 return Some((
                     vec![
@@ -811,6 +1117,186 @@ fn dive(
         }
     }
     None
+}
+
+/// Where a short leg's coupled lines start and end, and the ways out of
+/// its two sites.
+#[derive(Debug, Clone, Copy)]
+struct ShortEnds {
+    start: Point,
+    end: Point,
+    out_a: Point,
+    out_b: Point,
+    plane: usize,
+}
+
+/// Ends for a short leg laid out without a search: each site faces the
+/// other (its part's way out when that points towards the other site, else
+/// straight at it), and the lines start either where the fan-outs can turn
+/// in at 45 degrees (`tight` false) or just past the pads, the fan-outs
+/// converging straight (`tight` true).
+fn short_ends(
+    board: &Board,
+    routing: &[usize],
+    shape: &PairShape,
+    leg: &PairLeg,
+    tight: bool,
+) -> Option<ShortEnds> {
+    let plane = site_plane(board, routing, &leg.from)?;
+    if site_plane(board, routing, &leg.to)? != plane {
+        return None;
+    }
+    let (a, b) = (leg.from.middle(board), leg.to.middle(board));
+    let towards = unit((b.0 - a.0, b.1 - a.1))?;
+    let facing = |exit: Option<Point>, towards: Point| -> u8 {
+        match exit {
+            Some(e) if e.0 * towards.0 + e.1 * towards.1 > 0.3 => nearest_direction(e),
+            _ => nearest_direction(towards),
+        }
+    };
+    let (way_a, way_b) = (
+        facing(leg.from.exit, towards),
+        facing(leg.to.exit, (-towards.0, -towards.1)),
+    );
+    let distance = |end: &LegEnd, way: u8| {
+        if tight {
+            let out = direction_vector(way);
+            let middle = end.middle(board);
+            [end.p_pad, end.n_pad]
+                .iter()
+                .map(|&i| {
+                    let pad = &board.pads[i];
+                    let offset = (pad.shape.centre.0 - middle.0, pad.shape.centre.1 - middle.1);
+                    let (hx, hy) = pad.shape.board_half();
+                    offset.0 * out.0 + offset.1 * out.1 + out.0.abs() * hx + out.1.abs() * hy
+                })
+                .fold(0.0, f64::max)
+                + shape.clearance
+                + shape.track / 2.0
+        } else {
+            launch_distance(board, end, way, shape)
+        }
+    };
+    let (out_a, out_b) = (direction_vector(way_a), direction_vector(way_b));
+    let (da, db) = (distance(&leg.from, way_a), distance(&leg.to, way_b));
+    Some(ShortEnds {
+        start: (a.0 + out_a.0 * da, a.1 + out_a.1 * da),
+        end: (b.0 + out_b.0 * db, b.1 + out_b.1 * db),
+        out_a,
+        out_b,
+        plane,
+    })
+}
+
+/// A short leg laid out directly as a coupled pair, without a search:
+/// from one launch to the other straight, with a 45-degree dogleg when the
+/// two sites face each other off line, or through the corner where the two
+/// launches' rays meet. The exact check decides whether it fits.
+fn dogleg_pair(
+    board: &Board,
+    routing: &[usize],
+    shape: &PairShape,
+    leg: &PairLeg,
+    ends: &ShortEnds,
+) -> Result<RoutedLeg, String> {
+    let ShortEnds {
+        start,
+        end,
+        out_a,
+        out_b,
+        plane,
+    } = *ends;
+    let gap = (end.0 - start.0, end.1 - start.1);
+    let centre = if out_a.0 * out_b.0 + out_a.1 * out_b.1 < -0.99 {
+        // Facing each other: straight, or a dogleg across the offset.
+        let along = gap.0 * out_a.0 + gap.1 * out_a.1;
+        let lateral = cross(out_a, gap).abs();
+        if along <= 0.0 {
+            return Err("the launches overlap".into());
+        }
+        if lateral < 1e-6 {
+            vec![start, end]
+        } else if along > lateral + 1e-6 {
+            let s = (along - lateral) / 2.0;
+            vec![
+                start,
+                (start.0 + out_a.0 * s, start.1 + out_a.1 * s),
+                (end.0 + out_b.0 * s, end.1 + out_b.1 * s),
+                end,
+            ]
+        } else {
+            // Too far off line for 45 degrees: straight across, steeper.
+            vec![start, end]
+        }
+    } else {
+        // Through the corner where the two launch rays meet.
+        let denominator = cross(out_a, out_b);
+        if denominator.abs() < 1e-9 {
+            return Err("the launches run side by side".into());
+        }
+        let t = cross(gap, out_b) / denominator;
+        let u = cross(gap, out_a) / denominator;
+        if t <= 0.0 || u <= 0.0 {
+            return Err("the launches' rays do not meet ahead of both sites".into());
+        }
+        vec![start, (start.0 + out_a.0 * t, start.1 + out_a.1 * t), end]
+    };
+    let first = unit((centre[1].0 - centre[0].0, centre[1].1 - centre[0].1)).ok_or("no length")?;
+    let n = centre.len();
+    let last = unit((
+        centre[n - 1].0 - centre[n - 2].0,
+        centre[n - 1].1 - centre[n - 2].1,
+    ))
+    .ok_or("no length")?;
+    let (side_from, side_to) = (
+        p_side(first, leg.from.across(board)),
+        p_side(last, leg.to.across(board)),
+    );
+    if side_from != 0.0 && side_to != 0.0 && side_from != side_to {
+        return Err("P and N swap sides and a short leg has no room for a crossover".into());
+    }
+    let side = if side_from != 0.0 {
+        side_from
+    } else if side_to != 0.0 {
+        side_to
+    } else {
+        1.0
+    };
+    let pad = |i: usize| board.pads[i].shape.centre;
+    let split = split_pair(
+        shape,
+        std::slice::from_ref(&centre),
+        &[],
+        side,
+        [
+            pad(leg.from.p_pad),
+            pad(leg.from.n_pad),
+            pad(leg.to.p_pad),
+            pad(leg.to.n_pad),
+        ],
+        [out_a, out_b],
+    )?;
+    let layer = board.copper[routing[plane]].clone();
+    let line = |copper: &super::coupled::LineCopper| LineTracks {
+        pieces: copper
+            .pieces
+            .iter()
+            .map(|(_, points)| (layer.clone(), points.clone()))
+            .collect(),
+        vias: Vec::new(),
+        ends: Some(copper.ends),
+    };
+    Ok(RoutedLeg {
+        pair: leg.pair,
+        nets: [leg.p_net.clone(), leg.n_net.clone()],
+        lines: [line(&split.p), line(&split.n)],
+        crossovers: 0,
+        via_pairs: 0,
+        centre_length: super::coupled::polyline_length(&centre),
+        width: shape.track,
+        kind: LegKind::Dogleg,
+        open_ends: [false; 2],
+    })
 }
 
 /// Two straight tracks, P pad to P pad and N pad to N pad, for a leg too
@@ -869,6 +1355,7 @@ fn direct_leg(
         LineTracks {
             pieces: vec![(layer.clone(), points)],
             vias: Vec::new(),
+            ends: None,
         }
     };
     let (a, b) = (leg.from.middle(board), leg.to.middle(board));
@@ -883,7 +1370,8 @@ fn direct_leg(
         via_pairs: 0,
         centre_length: (a.0 - b.0).hypot(a.1 - b.1),
         width,
-        direct: true,
+        kind: LegKind::Direct,
+        open_ends: [false; 2],
     })
 }
 
@@ -892,8 +1380,423 @@ fn mm(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-/// Route every leg of the plan coupled, then match lengths. Legs that fail
-/// are reported and left for the single-net router.
+/// Names of the 8 grid directions, for reports.
+const DIRECTION_NAMES: [&str; 8] = ["+x", "-x", "+y", "-y", "+x+y", "+x-y", "-x+y", "-x-y"];
+
+/// Most pair legs ripped up to let one failed leg through.
+const MAX_BLOCKERS: usize = 3;
+/// Rounds of rip-up and retry over the failed legs.
+const RIP_UP_ROUNDS: usize = 2;
+
+/// A leg kept on the fat map, with the cells its copper takes there.
+#[derive(Debug, Clone)]
+struct Committed {
+    leg: RoutedLeg,
+    cells: (Vec<CellIndex>, Vec<CellIndex>),
+}
+
+/// The pair stage's working state for one order of the legs.
+struct PairRouter<'a, 'b> {
+    board: &'b Board,
+    plan: &'a PairPlan,
+    shape: PairShape,
+    rules: Rules,
+    map: FatMap<'b>,
+    search: Search,
+    launches: Vec<Option<(Launch, Launch)>>,
+    /// Each leg's launch footprints, reserved while it waits to be routed.
+    launch_cells: Vec<(Vec<CellIndex>, Vec<CellIndex>)>,
+    reserved: Vec<bool>,
+    /// Whether P and N must swap sides between the launches as placed.
+    crossover_needed: Vec<bool>,
+    routed: Vec<Option<Committed>>,
+    reasons: Vec<Vec<String>>,
+    /// The map with every launch reserved and nothing routed, for probing
+    /// which legs block a failed one.
+    clean: Occupancy,
+    /// Rip-up transactions kept, and tried.
+    rip_ups: (usize, usize),
+}
+
+impl<'a, 'b> PairRouter<'a, 'b> {
+    /// The fat map and every leg's launches, reserved.
+    fn new(
+        board: &'b Board,
+        settings: &Settings,
+        plan: &'a PairPlan,
+        shape: PairShape,
+    ) -> Result<Self, String> {
+        let mut map = FatMap::new(board, settings, &shape)?;
+        let grid = map.prep.grid;
+        let routing = map.prep.routing.clone();
+        let mut launches = Vec::with_capacity(plan.legs.len());
+        let mut launch_cells = Vec::with_capacity(plan.legs.len());
+        let mut crossover_needed = Vec::with_capacity(plan.legs.len());
+        for leg in &plan.legs {
+            let (from_middle, to_middle) = (leg.from.middle(board), leg.to.middle(board));
+            let towards = (to_middle.0 - from_middle.0, to_middle.1 - from_middle.1);
+            // Each end launches the way its part faces, else (a connector
+            // whose mating side is nearer the board edge than its pins' far
+            // side) the opposite way, else straight towards the other end.
+            let ways = |exit: Option<Point>, towards: Point| -> Vec<u8> {
+                let mut ways: Vec<u8> = Vec::new();
+                if let Some(exit) = exit {
+                    ways.push(nearest_direction(exit));
+                    ways.push(opposite(nearest_direction(exit)));
+                }
+                ways.push(nearest_direction(towards));
+                ways.dedup();
+                ways
+            };
+            let planes =
+                site_plane(board, &routing, &leg.from).zip(site_plane(board, &routing, &leg.to));
+            let launch_one = |end: &LegEnd, plane: usize, way: u8| {
+                let distance = launch_distance(board, end, way, &shape);
+                launch(
+                    &grid,
+                    &map.occupancy,
+                    plane,
+                    end.middle(board),
+                    way,
+                    distance,
+                )
+            };
+            let found = planes.and_then(|(from_plane, to_plane)| {
+                let from = ways(leg.from.exit, towards)
+                    .into_iter()
+                    .find_map(|way| launch_one(&leg.from, from_plane, way))?;
+                let to = ways(leg.to.exit, (-towards.0, -towards.1))
+                    .into_iter()
+                    .find_map(|way| launch_one(&leg.to, to_plane, way))?;
+                Some((from, to))
+            });
+            let needed = found.as_ref().is_some_and(|(from, to)| {
+                let side_from = p_side(direction_vector(from.direction), leg.from.across(board));
+                let side_to = p_side(
+                    direction_vector(opposite(to.direction)),
+                    leg.to.across(board),
+                );
+                side_from != 0.0 && side_to != 0.0 && side_from != side_to
+            });
+            crossover_needed.push(needed);
+            let mut cells = (Vec::new(), Vec::new());
+            if let Some((from, to)) = &found {
+                for launch in [from, to] {
+                    let (fixed, sites) = map.launch_footprint(launch);
+                    cells.0.extend(fixed);
+                    cells.1.extend(sites);
+                }
+                map.apply(&cells, true);
+            }
+            launch_cells.push(cells);
+            launches.push(found);
+        }
+        let clean = map.occupancy.clone();
+        let legs = plan.legs.len();
+        Ok(Self {
+            board,
+            plan,
+            shape,
+            rules: settings.rules,
+            search: Search::new(&grid),
+            map,
+            reserved: launches.iter().map(Option::is_some).collect(),
+            launches,
+            launch_cells,
+            crossover_needed,
+            routed: vec![None; legs],
+            reasons: vec![Vec::new(); legs],
+            clean,
+            rip_ups: (0, 0),
+        })
+    }
+
+    /// Site-to-site distance of a leg.
+    fn span(&self, i: usize) -> f64 {
+        let leg = &self.plan.legs[i];
+        let (a, b) = (leg.from.middle(self.board), leg.to.middle(self.board));
+        (a.0 - b.0).hypot(a.1 - b.1)
+    }
+
+    /// Stop reserving a leg's launches.
+    fn release(&mut self, i: usize) {
+        if self.reserved[i] {
+            let cells = std::mem::take(&mut self.launch_cells[i]);
+            self.map.apply(&cells, false);
+            self.launch_cells[i] = cells;
+            self.reserved[i] = false;
+        }
+    }
+
+    /// The rule a candidate breaks against the board and the other legs'
+    /// copper, if any.
+    fn breaks(&self, i: usize, candidate: &RoutedLeg) -> Option<String> {
+        let (mut tracks, mut vias) = candidate.copper(&self.rules);
+        for (j, committed) in self.routed.iter().enumerate() {
+            if let (true, Some(c)) = (j != i, committed) {
+                let (t, v) = c.leg.copper(&self.rules);
+                tracks.extend(t);
+                vias.extend(v);
+            }
+        }
+        let leg = &self.plan.legs[i];
+        let ours = |net: &str| net == leg.p_net || net == leg.n_net;
+        check::check(self.board, &self.rules, &tracks, &vias)
+            .into_iter()
+            .find(|v| ours(&v.net) || v.other_net.as_deref().is_some_and(ours))
+            .map(|v| {
+                format!(
+                    "the split pair breaks a rule ({} at {:.3}, {:.3})",
+                    v.what, v.at.0, v.at.1
+                )
+            })
+    }
+
+    /// The first candidate route of a leg that keeps every rule, against
+    /// the map as it stands. Short legs try a dogleg pair first and two
+    /// direct tracks last; every leg tries the coupled search.
+    fn candidate(&mut self, i: usize, settings: &PairSettings) -> Result<RoutedLeg, Vec<String>> {
+        let leg = &self.plan.legs[i];
+        let short = self.span(i) < DIRECT_SPAN_MM;
+        let mut reasons = Vec::new();
+        for attempt in 0..3 {
+            let found = match (attempt, short) {
+                (0, true) if settings.dogleg_short => {
+                    let mut found = Err("the two sites share no layer".to_string());
+                    for tight in [false, true] {
+                        let Some(ends) =
+                            short_ends(self.board, &self.map.prep.routing, &self.shape, leg, tight)
+                        else {
+                            continue;
+                        };
+                        found = dogleg_pair(
+                            self.board,
+                            &self.map.prep.routing,
+                            &self.shape,
+                            leg,
+                            &ends,
+                        )
+                        .and_then(|c| match self.breaks(i, &c) {
+                            None => Ok(c),
+                            Some(reason) => Err(reason),
+                        });
+                        if found.is_ok() {
+                            break;
+                        }
+                    }
+                    found
+                }
+                (1, _) => match &self.launches[i] {
+                    Some((from, to)) => route_leg(
+                        self.board,
+                        &self.shape,
+                        &self.map,
+                        &mut self.search,
+                        leg,
+                        from,
+                        to,
+                        self.crossover_needed[i],
+                    ),
+                    None => Err("no room to launch the pair out of one of its sites".into()),
+                },
+                (2, true) => direct_leg(self.board, &self.map.prep.routing, leg, self.shape.track),
+                _ => continue,
+            };
+            match found {
+                Ok(candidate) => match self.breaks(i, &candidate) {
+                    None => return Ok(candidate),
+                    Some(reason) => {
+                        reasons.push(reason);
+                        // A fan-out squeezed between parts may be what
+                        // breaks the rule: keep the coupled lines and leave
+                        // that end's fan-outs to the single-net router.
+                        if settings.open_fan_outs && candidate.kind != LegKind::Direct {
+                            for ends in [[true, false], [false, true], [true, true]] {
+                                if let Some(open) = candidate.without_fan_outs(ends) {
+                                    if self.breaks(i, &open).is_none() {
+                                        return Ok(open);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                Err(reason) => reasons.push(reason),
+            }
+        }
+        Err(reasons)
+    }
+
+    /// Keep a leg's route on the map.
+    fn commit(&mut self, i: usize, leg: RoutedLeg) {
+        let (tracks, vias) = leg.copper(&self.rules);
+        let cells = self.map.footprint(self.board, &tracks, &vias);
+        self.map.apply(&cells, true);
+        self.routed[i] = Some(Committed { leg, cells });
+        self.reasons[i].clear();
+    }
+
+    /// Take a leg's route off the map.
+    fn rip(&mut self, i: usize) -> Option<Committed> {
+        let committed = self.routed[i].take()?;
+        self.map.apply(&committed.cells, false);
+        Some(committed)
+    }
+
+    /// Route a leg against the map as it stands; false when it falls back.
+    fn route(&mut self, i: usize, settings: &PairSettings) -> bool {
+        self.release(i);
+        match self.candidate(i, settings) {
+            Ok(leg) => {
+                self.commit(i, leg);
+                true
+            }
+            Err(reasons) => {
+                self.reasons[i] = reasons;
+                false
+            }
+        }
+    }
+
+    /// A route for a failed leg on the map with no pair routed (launches
+    /// still reserved), to see which legs stand in its way.
+    fn probe(&mut self, i: usize) -> Option<RoutedLeg> {
+        let leg = &self.plan.legs[i];
+        let (from, to) = self.launches[i].as_ref()?;
+        if self.span(i) < DIRECT_SPAN_MM {
+            let routing = &self.map.prep.routing;
+            if let Some(dogleg) = short_ends(self.board, routing, &self.shape, leg, false)
+                .and_then(|ends| dogleg_pair(self.board, routing, &self.shape, leg, &ends).ok())
+            {
+                return Some(dogleg);
+            }
+        }
+        let mut clean = self.clean.clone();
+        clean.remove_fixed(&self.launch_cells[i].0);
+        clean.remove_directional(&self.launch_cells[i].1);
+        std::mem::swap(&mut self.map.occupancy, &mut clean);
+        let found = route_leg(
+            self.board,
+            &self.shape,
+            &self.map,
+            &mut self.search,
+            leg,
+            from,
+            to,
+            self.crossover_needed[i],
+        );
+        std::mem::swap(&mut self.map.occupancy, &mut clean);
+        found.ok()
+    }
+
+    /// Routed legs whose copper breaks a rule against a candidate's.
+    fn blockers(&self, i: usize, candidate: &RoutedLeg) -> Vec<usize> {
+        let leg = &self.plan.legs[i];
+        let ours = |net: &str| net == leg.p_net || net == leg.n_net;
+        let (tracks, vias) = candidate.copper(&self.rules);
+        (0..self.routed.len())
+            .filter(|&j| {
+                let Some(other) = &self.routed[j] else {
+                    return false;
+                };
+                let (mut t, mut v) = other.leg.copper(&self.rules);
+                t.extend(tracks.iter().cloned());
+                v.extend(vias.iter().cloned());
+                check::check(self.board, &self.rules, &t, &v)
+                    .iter()
+                    .any(|x| {
+                        ours(&x.net) != x.other_net.as_deref().is_some_and(ours)
+                            && x.other_net.is_some()
+                    })
+            })
+            .collect()
+    }
+
+    /// Rip-up and retry, as a transaction: for each failed leg, find the
+    /// pair legs in its way, take them up, route the failed leg, then route
+    /// them again. Kept only if every one of them routes again (one fewer
+    /// fallback); otherwise everything goes back as it was.
+    fn rip_up_and_retry(&mut self, settings: &PairSettings) {
+        for _ in 0..RIP_UP_ROUNDS {
+            let mut improved = false;
+            for i in 0..self.plan.legs.len() {
+                if self.routed[i].is_some() || self.launches[i].is_none() {
+                    continue;
+                }
+                let Some(probe) = self.probe(i) else {
+                    continue;
+                };
+                let blockers = self.blockers(i, &probe);
+                if blockers.is_empty() || blockers.len() > MAX_BLOCKERS {
+                    continue;
+                }
+                self.rip_ups.1 += 1;
+                let saved: Vec<(usize, Committed)> = blockers
+                    .iter()
+                    .filter_map(|&j| Some((j, self.rip(j)?)))
+                    .collect();
+                let mut done = Vec::new();
+                let mut kept = false;
+                if self.route(i, settings) {
+                    done.push(i);
+                    kept = true;
+                    for &j in &blockers {
+                        if self.route(j, settings) {
+                            done.push(j);
+                        } else {
+                            kept = false;
+                            break;
+                        }
+                    }
+                }
+                if kept {
+                    self.rip_ups.0 += 1;
+                    improved = true;
+                } else {
+                    for j in done {
+                        self.rip(j);
+                    }
+                    for (j, committed) in saved {
+                        self.map.apply(&committed.cells, true);
+                        self.routed[j] = Some(committed);
+                        self.reasons[j].clear();
+                    }
+                    if self.routed[i].is_none() && self.reasons[i].is_empty() {
+                        self.reasons[i]
+                            .push("no room for the coupled pair between its sites".into());
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+
+    /// Legs that fall back, then legs routed as direct tracks, then the
+    /// length of the coupled centre lines: lower is better.
+    fn score(&self) -> (usize, usize, u64) {
+        let fallbacks = self.routed.iter().filter(|r| r.is_none()).count();
+        let direct = self
+            .routed
+            .iter()
+            .flatten()
+            .filter(|c| c.leg.kind == LegKind::Direct)
+            .count();
+        let length: f64 = self
+            .routed
+            .iter()
+            .flatten()
+            .map(|c| c.leg.centre_length)
+            .sum();
+        (fallbacks, direct, (length * 1000.0) as u64)
+    }
+}
+
+/// Route every leg of the plan as a coupled pair, then match lengths. The
+/// legs are routed in two orders (shortest first, longest first) on their
+/// own threads, each followed by rip-up and retry, and the better result is
+/// kept. Legs that fail are reported and left for the single-net router.
 pub(crate) fn route_pairs(
     board: &Board,
     settings: &Settings,
@@ -905,88 +1808,12 @@ pub(crate) fn route_pairs(
             tracks: Vec::new(),
             vias: Vec::new(),
             report: json!({ "pairs_found": plan.pairs.len(), "legs": 0 }),
+            fallback_pairs: Vec::new(),
         });
     }
     let rules = settings.rules;
-    let shape = pair_shape(&rules, &settings.pairs);
-    let mut plain = FatMap::new(board, settings, &shape, shape.via_pair_reach())?;
-    let mut crossing = FatMap::new(board, settings, &shape, shape.crossover_reach())?;
-    let grid = plain.prep.grid;
-    let mut search = Search::new(&grid);
-
-    // Launches out of every site first, each reserved so that no other
-    // pair's route takes the way out of a site before its own pair is routed.
-    let mut launches: Vec<Option<(Launch, Launch)>> = Vec::with_capacity(plan.legs.len());
-    let mut twisted_legs = Vec::with_capacity(plan.legs.len());
-    for leg in &plan.legs {
-        let (from_middle, to_middle) = (leg.from.middle(board), leg.to.middle(board));
-        let towards = (to_middle.0 - from_middle.0, to_middle.1 - from_middle.1);
-        // Each end launches the way its part faces, else (a connector whose
-        // mating side is nearer the board edge than its pins' far side) the
-        // opposite way, else straight towards the other end.
-        let ways = |exit: Option<Point>, towards: Point| -> Vec<u8> {
-            let mut ways: Vec<u8> = Vec::new();
-            if let Some(exit) = exit {
-                ways.push(nearest_direction(exit));
-                ways.push(opposite(nearest_direction(exit)));
-            }
-            ways.push(nearest_direction(towards));
-            ways.dedup();
-            ways
-        };
-        let planes = site_plane(board, &plain.prep.routing, &leg.from).zip(site_plane(
-            board,
-            &plain.prep.routing,
-            &leg.to,
-        ));
-        let launch_one = |end: &LegEnd, plane: usize, way: u8| {
-            let distance = launch_distance(board, end, way, &shape);
-            launch(
-                &grid,
-                &plain.occupancy,
-                plane,
-                end.middle(board),
-                way,
-                distance,
-            )
-        };
-        let found = planes.and_then(|(from_plane, to_plane)| {
-            let from = ways(leg.from.exit, towards)
-                .into_iter()
-                .find_map(|way| launch_one(&leg.from, from_plane, way))?;
-            let to = ways(leg.to.exit, (-towards.0, -towards.1))
-                .into_iter()
-                .find_map(|way| launch_one(&leg.to, to_plane, way))?;
-            Some((from, to))
-        });
-        let (from_direction, to_direction) = match &found {
-            Some((from, to)) => (from.direction, to.direction),
-            None => (
-                nearest_direction(leg.from.exit.unwrap_or(towards)),
-                nearest_direction(leg.to.exit.unwrap_or((-towards.0, -towards.1))),
-            ),
-        };
-        // Twisted when P is on one side leaving the first site and on the
-        // other arriving at the second.
-        let side_from = p_side(direction_vector(from_direction), leg.from.across(board));
-        let side_to = p_side(
-            direction_vector(opposite(to_direction)),
-            leg.to.across(board),
-        );
-        twisted_legs.push(side_from != 0.0 && side_to != 0.0 && side_from != side_to);
-        if let Some((from, to)) = &found {
-            for map in [&mut plain, &mut crossing] {
-                for launch in [from, to] {
-                    let cells = map.launch_footprint(launch);
-                    map.occupancy.add_fixed(&cells);
-                }
-            }
-        }
-        launches.push(found);
-    }
-
-    // Shortest legs first.
-    let mut order: Vec<usize> = (0..plan.legs.len()).collect();
+    let pairs = &settings.pairs;
+    let shape = pair_shape(&rules, pairs);
     let span = |i: usize| {
         let (a, b) = (
             plan.legs[i].from.middle(board),
@@ -994,102 +1821,61 @@ pub(crate) fn route_pairs(
         );
         (a.0 - b.0).hypot(a.1 - b.1)
     };
-    order.sort_by(|&a, &b| span(a).total_cmp(&span(b)));
-    let mut routed: Vec<RoutedLeg> = Vec::new();
-    let mut kept_tracks: Vec<NewTrack> = Vec::new();
-    let mut kept_vias: Vec<NewVia> = Vec::new();
-    let mut outcomes: Vec<LegOutcome> = Vec::new();
-    for &i in &order {
-        let leg = &plan.legs[i];
-        let twisted = twisted_legs[i];
-        // The leg's own launches are free for it.
-        if let Some((from, to)) = &launches[i] {
-            for map in [&mut plain, &mut crossing] {
-                for launch in [from, to] {
-                    let cells = map.launch_footprint(launch);
-                    map.occupancy.remove_fixed(&cells);
-                }
-            }
+    let mut shortest_first: Vec<usize> = (0..plan.legs.len()).collect();
+    shortest_first.sort_by(|&a, &b| span(a).total_cmp(&span(b)));
+    let longest_first: Vec<usize> = shortest_first.iter().rev().copied().collect();
+    let orders = [
+        ("shortest legs first", shortest_first),
+        ("longest legs first", longest_first),
+    ];
+    let runs: Vec<Result<(PairRouter, &str), String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = orders
+            .iter()
+            .take(pairs.orderings.clamp(1, 2))
+            .map(|(name, order)| {
+                scope.spawn(move || -> Result<(PairRouter, &str), String> {
+                    let mut router = PairRouter::new(board, settings, plan, shape)?;
+                    for &i in order {
+                        router.route(i, pairs);
+                    }
+                    if pairs.rip_up {
+                        router.rip_up_and_retry(pairs);
+                    }
+                    Ok((router, *name))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a pair thread panicked"))
+            .collect()
+    });
+    let mut tried = Vec::new();
+    let mut best: Option<(PairRouter, &str)> = None;
+    for run in runs {
+        let (router, name) = run?;
+        tried.push(json!({ "ordering": name, "legs_fallback": router.score().0, "legs_direct": router.score().1 }));
+        if best
+            .as_ref()
+            .is_none_or(|(b, _)| router.score() < b.score())
+        {
+            best = Some((router, name));
         }
-        // Candidates in order of preference: two direct tracks for a very
-        // short leg, then the coupled route (a twisted leg on the map sized
-        // for crossovers; any other on the plain map, then on the roomier
-        // crossover map, whose bigger via sites sometimes land elsewhere).
-        let mut reasons: Vec<String> = Vec::new();
-        let mut kept: Option<RoutedLeg> = None;
-        for attempt in 0..4 {
-            let candidate = match attempt {
-                0 if span(i) < DIRECT_SPAN_MM => {
-                    direct_leg(board, &plain.prep.routing, leg, shape.track)
-                }
-                1 | 2 => {
-                    let Some((from, to)) = &launches[i] else {
-                        if attempt == 1 {
-                            reasons
-                                .push("no room to launch the pair out of one of its sites".into());
-                        }
-                        continue;
-                    };
-                    let map = match (attempt, twisted) {
-                        (1, false) => &plain,
-                        (1, true) => &crossing,
-                        (_, false) => &crossing,
-                        (_, true) => continue,
-                    };
-                    route_leg(board, &shape, map, &mut search, leg, from, to, twisted)
-                }
-                _ => continue,
-            };
-            let candidate = match candidate {
-                Ok(candidate) => candidate,
-                Err(reason) => {
-                    reasons.push(reason);
-                    continue;
-                }
-            };
-            let (tracks, vias) = candidate.copper(&rules);
-            let mut all_tracks = kept_tracks.clone();
-            all_tracks.extend(tracks.iter().cloned());
-            let mut all_vias = kept_vias.clone();
-            all_vias.extend(vias.iter().cloned());
-            let ours = |net: &str| net == leg.p_net || net == leg.n_net;
-            let broken: Vec<check::Violation> = check::check(board, &rules, &all_tracks, &all_vias)
-                .into_iter()
-                .filter(|v| ours(&v.net) || v.other_net.as_deref().is_some_and(ours))
-                .collect();
-            if let Some(first) = broken.first() {
-                reasons.push(format!(
-                    "the split pair breaks a rule ({} at {:.3}, {:.3})",
-                    first.what, first.at.0, first.at.1
-                ));
-                continue;
-            }
-            for map in [&mut plain, &mut crossing] {
-                let cells = map.footprint(board, &tracks, &vias);
-                map.occupancy.add_fixed(&cells);
-            }
-            kept_tracks = all_tracks;
-            kept_vias = all_vias;
-            kept = Some(candidate);
-            break;
-        }
-        if let Some(candidate) = &kept {
-            routed.push(candidate.clone());
-        }
-        outcomes.push(LegOutcome {
-            leg: i,
-            reason: (kept.is_none()).then(|| reasons.join("; ")),
-            routed: kept,
-            twisted,
-        });
     }
+    let (router, ordering) = best.ok_or("no pair ordering ran")?;
     let routing_seconds = started.elapsed().as_secs_f64();
 
     // Length matching: per pair, then per channel end to end.
     let tuning_started = Instant::now();
+    let leg_of: Vec<usize> = (0..plan.legs.len())
+        .filter(|&i| router.routed[i].is_some())
+        .collect();
+    let mut routed: Vec<RoutedLeg> = leg_of
+        .iter()
+        .map(|&i| router.routed[i].as_ref().expect("routed").leg.clone())
+        .collect();
     let before = pair_tuning::pair_lengths(&routed, plan);
-    let tuning =
-        pair_tuning::match_lengths(board, &rules, &mut routed, plan, settings.pairs.max_skew);
+    let tuning = pair_tuning::match_lengths(board, &rules, &mut routed, plan, pairs.max_skew);
     let after = pair_tuning::pair_lengths(&routed, plan);
     let tuning_seconds = tuning_started.elapsed().as_secs_f64();
 
@@ -1099,31 +1885,38 @@ pub(crate) fn route_pairs(
         tracks.extend(t);
         vias.extend(v);
     }
-
-    outcomes.sort_by_key(|o| o.leg);
-    let legs_coupled = outcomes.iter().filter(|o| o.routed.is_some()).count();
-    let leg_reports: Vec<Value> = outcomes
-        .iter()
-        .map(|o| {
-            let leg = &plan.legs[o.leg];
+    let final_leg = |i: usize| leg_of.iter().position(|&l| l == i).map(|k| &routed[k]);
+    let count = |kind: LegKind| routed.iter().filter(|l| l.kind == kind).count();
+    let leg_reports: Vec<Value> = (0..plan.legs.len())
+        .map(|i| {
+            let leg = &plan.legs[i];
             let mut reply = json!({
                 "p": leg.p_net,
                 "n": leg.n_net,
                 "from_pins": leg.from.pins,
                 "to_pins": leg.to.pins,
-                "twisted": o.twisted,
-                "coupled": o.routed.is_some(),
+                "twisted": leg.twisted,
+                "launch": router.launches[i].as_ref().map(|(from, to)| json!({
+                    "from": DIRECTION_NAMES[from.direction as usize],
+                    "to": DIRECTION_NAMES[to.direction as usize],
+                    "crossover_needed": router.crossover_needed[i],
+                })),
+                "coupled": final_leg(i).is_some(),
             });
-            match &o.routed {
+            match final_leg(i) {
                 Some(r) => {
-                    reply["direct"] = json!(r.direct);
+                    reply["kind"] = json!(r.kind.name());
+                    reply["direct"] = json!(r.kind == LegKind::Direct);
                     reply["via_pairs"] = json!(r.via_pairs);
                     reply["crossovers"] = json!(r.crossovers);
                     reply["centre_length_mm"] = json!(mm(r.centre_length));
+                    if r.open_ends.contains(&true) {
+                        reply["fan_outs_left_to_single_nets"] = json!(r.open_ends);
+                    }
                 }
                 None => {
                     reply["fallback"] = json!("routed as two single nets");
-                    reply["reason"] = json!(o.reason);
+                    reply["reason"] = json!(router.reasons[i].join("; "));
                 }
             }
             reply
@@ -1135,32 +1928,47 @@ pub(crate) fn route_pairs(
         .enumerate()
         .map(|(i, (p, n))| {
             let legs = plan.legs.iter().filter(|l| l.pair == i).count();
-            let coupled = outcomes
-                .iter()
-                .filter(|o| o.routed.is_some() && plan.legs[o.leg].pair == i)
+            let coupled = (0..plan.legs.len())
+                .filter(|&l| plan.legs[l].pair == i && router.routed[l].is_some())
                 .count();
             json!({
                 "p": p,
                 "n": n,
                 "legs": legs,
-                "legs_coupled": coupled,
+                "legs_routed_by_pair_stage": coupled,
                 "skew_before_tuning_mm": before[i].map(|(p, n)| mm((p - n).abs())),
                 "skew_after_tuning_mm": after[i].map(|(p, n)| mm((p - n).abs())),
+            })
+        })
+        .collect();
+    // Pairs the single-net router finishes: a leg left to it, or a fan-out.
+    let fallback_pairs: Vec<usize> = (0..plan.pairs.len())
+        .filter(|&p| {
+            (0..plan.legs.len()).any(|l| {
+                plan.legs[l].pair == p
+                    && router.routed[l]
+                        .as_ref()
+                        .is_none_or(|c| c.leg.open_ends.contains(&true))
             })
         })
         .collect();
     let report = json!({
         "pairs_found": plan.pairs.len(),
         "legs": plan.legs.len(),
-        "legs_coupled": legs_coupled,
-        "legs_fallback": plan.legs.len() - legs_coupled,
+        "legs_coupled": count(LegKind::Coupled) + count(LegKind::Dogleg),
+        "legs_dogleg": count(LegKind::Dogleg),
+        "legs_direct": count(LegKind::Direct),
+        "legs_fallback": plan.legs.len() - routed.len(),
+        "ordering": ordering,
+        "orderings_tried": tried,
+        "rip_ups": { "kept": router.rip_ups.0, "tried": router.rip_ups.1 },
         "pair_shape": {
             "track_mm": shape.track,
             "gap_mm": shape.gap,
             "via_pitch_mm": mm(shape.via_pitch),
             "fat_track_mm": mm(2.0 * shape.fat_half()),
         },
-        "max_skew_mm": settings.pairs.max_skew,
+        "max_skew_mm": pairs.max_skew,
         "tuning": tuning,
         "pairs": pair_reports,
         "leg_details": leg_reports,
@@ -1173,13 +1981,14 @@ pub(crate) fn route_pairs(
         tracks,
         vias,
         report,
+        fallback_pairs,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::native_router::planner::tests::{board_text, settings};
+    use crate::tools::native_router::planner::tests::{board_text, settings, smd};
     use crate::tools::native_router::{check as exact, model::read_board, route_text};
 
     /// A part with a P pad, an N pad and an unconnected pad behind them, so
@@ -1241,6 +2050,7 @@ mod tests {
             via_gap: 0.1,
             max_skew: 0.05,
             width: None,
+            ..PairSettings::off()
         };
         s
     }
@@ -1349,5 +2159,101 @@ mod tests {
         assert_eq!(run.report["unrouted_connections"], 0, "{}", run.report);
         let routed = run.routed_text.unwrap();
         assert!(breaks(&text, &routed, &settings.rules).is_empty());
+    }
+
+    #[test]
+    fn directional_via_sites_fit_where_a_disc_does_not() {
+        // A lone pad; a via pair centred 0.65 mm above it. Travelling along
+        // x, its vias sit across the travel (one 0.35 mm from the pad's
+        // centre): too close. Travelling along y they sit beside each other
+        // along x, clear of it. A disc that fits every direction is too close
+        // either way.
+        let text = board_text(&smd("P", (10.0, 5.0), "Z").replace("0.8 0.8", "0.3 0.3"));
+        let board = read_board(&text).unwrap();
+        let mut settings = pair_settings(&["F.Cu", "B.Cu"]);
+        let shape = pair_shape(&settings.rules, &settings.pairs);
+        let site = |map: &FatMap, class: usize| {
+            let grid = &map.prep.grid;
+            let (x, y) = grid.nearest((10.0, 5.65)).unwrap();
+            let k = grid::direction_plane(SIDE_BY_SIDE, class);
+            map.occupancy.directional[grid.index(k, x, y) as usize]
+        };
+        let map = FatMap::new(&board, &settings, &shape).unwrap();
+        assert!(site(&map, 0) > 0, "across the travel, too close");
+        assert_eq!(site(&map, 1), 0, "along x beside each other, clear");
+        settings.pairs.directional_sites = false;
+        let discs = FatMap::new(&board, &settings, &shape).unwrap();
+        assert!(site(&discs, 0) > 0 && site(&discs, 1) > 0);
+    }
+
+    #[test]
+    fn a_short_leg_is_laid_out_as_a_coupled_dogleg() {
+        // Sites 2.2 mm apart and 0.3 mm off line, facing each other.
+        let text = board_text(
+            &(part("A", (5.0, 5.0), 1.0, -0.2, 0.2) + &part("B", (7.2, 5.3), -1.0, -0.2, 0.2)),
+        );
+        let settings = pair_settings(&["F.Cu"]);
+        let run = route_text(&text, &settings).unwrap();
+        let leg = &run.report["pairs"]["leg_details"][0];
+        assert_eq!(leg["kind"], "dogleg", "{leg}");
+        assert_eq!(run.report["unrouted_connections"], 0);
+        let routed = run.routed_text.unwrap();
+        assert!(breaks(&text, &routed, &settings.rules).is_empty());
+        let quality = &run.report["pair_quality"];
+        assert!(
+            quality["coupled_fraction"].as_f64().unwrap() > 0.3,
+            "{quality}"
+        );
+    }
+
+    #[test]
+    fn a_rolled_back_rip_up_leaves_the_map_as_it_was() {
+        let text = board_text(
+            &(part("A", (3.0, 5.0), 1.0, -0.2, 0.2) + &part("B", (17.0, 5.0), -1.0, -0.2, 0.2)),
+        );
+        let board = read_board(&text).unwrap();
+        let settings = pair_settings(&["F.Cu"]);
+        let plan = plan_pairs(&text, &board, &settings).unwrap();
+        let shape = pair_shape(&settings.rules, &settings.pairs);
+        let mut router = PairRouter::new(&board, &settings, &plan, shape).unwrap();
+        assert!(router.route(0, &settings.pairs));
+        let before = (
+            router.map.occupancy.fixed.clone(),
+            router.map.occupancy.directional.clone(),
+        );
+        // Take the leg up and put it back, as a failed transaction does.
+        let saved = router.rip(0).unwrap();
+        assert_ne!(router.map.occupancy.fixed, before.0);
+        router.map.apply(&saved.cells, true);
+        router.routed[0] = Some(saved);
+        assert_eq!(router.map.occupancy.fixed, before.0);
+        assert_eq!(router.map.occupancy.directional, before.1);
+        // With nothing in its way, rip-up has nothing to do.
+        router.rip_up_and_retry(&settings.pairs);
+        assert_eq!(router.rip_ups, (0, 0));
+    }
+
+    #[test]
+    fn a_leg_can_leave_its_fan_outs_to_the_single_net_router() {
+        let text = board_text(
+            &(part("A", (3.0, 5.0), 1.0, -0.2, 0.2) + &part("B", (17.0, 5.0), -1.0, -0.2, 0.2)),
+        );
+        let board = read_board(&text).unwrap();
+        let settings = pair_settings(&["F.Cu"]);
+        let plan = plan_pairs(&text, &board, &settings).unwrap();
+        let shape = pair_shape(&settings.rules, &settings.pairs);
+        let mut router = PairRouter::new(&board, &settings, &plan, shape).unwrap();
+        router.release(0);
+        let leg = router.candidate(0, &settings.pairs).unwrap();
+        let open = leg.without_fan_outs([true, false]).unwrap();
+        let p = &open.lines[0];
+        let ends = p.ends.unwrap();
+        // The P line now starts where coupling starts, and still ends on
+        // its pad.
+        assert_eq!(p.pieces[0].1[0], ends[0]);
+        let pad = board.pads[plan.legs[0].to.p_pad].shape.centre;
+        assert_eq!(*p.pieces.last().unwrap().1.last().unwrap(), pad);
+        assert_eq!(open.open_ends, [true, false]);
+        assert!(open.lines[0].length() < leg.lines[0].length());
     }
 }

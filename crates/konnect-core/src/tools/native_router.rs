@@ -15,7 +15,8 @@
 //! crossovers where P and N must swap sides, and length matching
 //! (`pair_tuning`). The pair copper then stands on the board as existing
 //! copper for the single-net router, which also routes any leg that could not
-//! be routed coupled. `measure` audits the result's pairs.
+//! be routed coupled. Pairs that router finished are length-matched on the
+//! final copper (`retune`). `measure` audits the result's pairs.
 
 mod check;
 mod coupled;
@@ -27,6 +28,7 @@ mod output;
 mod pair_tuning;
 mod pairs;
 mod planner;
+mod retune;
 mod search;
 
 use crate::mcp::protocol::CallToolResult;
@@ -48,6 +50,8 @@ const EXPANSION_LIMIT: u64 = 1_500_000;
 /// Default skew (per pair and per channel) above which the shorter line of
 /// a pair is lengthened, in mm.
 const DEFAULT_MAX_SKEW_MM: f64 = 0.5;
+/// Most passes of length matching on the final copper.
+const RETUNE_PASSES: usize = 3;
 
 /// Rules from the project: the Default netclass and the board minimums of
 /// the `.kicad_pro`, overridden by unconditional rules in the `.kicad_dru`.
@@ -226,10 +230,10 @@ pub(crate) fn route_text(text: &str, settings: &Settings) -> Result<NativeRun, S
     let started = Instant::now();
     // Differential pairs first, coupled; their copper then stands on the
     // board as existing copper for the single nets.
+    let original_text = text;
     let original = model::read_board(text)?;
     let pair_plan = pairs::plan_pairs(text, &original, settings)?;
     let pair_outcome = pairs::route_pairs(&original, settings, &pair_plan)?;
-    drop(original);
     let pair_seconds = started.elapsed().as_secs_f64();
     let staged: String;
     let text: &str = if pair_outcome.tracks.is_empty() && pair_outcome.vias.is_empty() {
@@ -297,21 +301,52 @@ pub(crate) fn route_text(text: &str, settings: &Settings) -> Result<NativeRun, S
     let write_started = Instant::now();
     let first = board.copper.first().cloned().unwrap_or_default();
     let last = board.copper.last().cloned().unwrap_or_default();
-    let routed_text = if chosen.result.tracks.is_empty()
-        && chosen.result.vias.is_empty()
-        && pair_outcome.tracks.is_empty()
-    {
+    // All new copper, pairs first, on the original board's text.
+    let mut tracks = pair_outcome.tracks.clone();
+    tracks.extend(chosen.result.tracks.iter().cloned());
+    let mut vias = pair_outcome.vias.clone();
+    vias.extend(chosen.result.vias.iter().cloned());
+    // Pairs the single-net router finished are length-matched now, on the
+    // final copper.
+    let retune_started = Instant::now();
+    let mut retuned = Vec::new();
+    if settings.pairs.retune && !pair_outcome.fallback_pairs.is_empty() {
+        // Passes while one still shortens some skew.
+        for _ in 0..RETUNE_PASSES {
+            let pass = retune::retune(
+                original_text,
+                &original,
+                &settings.rules,
+                &mut tracks,
+                &vias,
+                &pair_plan,
+                &pair_outcome.fallback_pairs,
+                settings.pairs.max_skew,
+            );
+            let improved = pass["targets"].as_array().is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|t| t["skew_after_mm"].as_f64() < t["skew_before_mm"].as_f64())
+            });
+            retuned.push(pass);
+            if !improved {
+                break;
+            }
+        }
+    }
+    let retune_seconds = retune_started.elapsed().as_secs_f64();
+    let routed_text = if tracks.is_empty() && vias.is_empty() {
         None
     } else {
         Some(output::add_copper(
-            text,
-            &chosen.result.tracks,
-            &chosen.result.vias,
+            original_text,
+            &tracks,
+            &vias,
             &first,
             &last,
         )?)
     };
-    let write_seconds = write_started.elapsed().as_secs_f64();
+    let write_seconds = write_started.elapsed().as_secs_f64() - retune_seconds;
     // The pairs as routed, measured on the result: skew per pair and per
     // channel end to end, and how much of each runs coupled.
     let pair_quality = match (&settings.pairs.mode, &routed_text) {
@@ -369,9 +404,11 @@ pub(crate) fn route_text(text: &str, settings: &Settings) -> Result<NativeRun, S
             .map(|(net, why)| json!({"net": net, "reason": why})).collect::<Vec<_>>(),
         "pads_without_grid_cell": prep.unreachable_pads,
         "pairs": pair_outcome.report,
+        "pairs_retuned_after_single_nets": retuned,
         "pair_quality": pair_quality,
         "seconds": {
             "pairs": round3(pair_seconds),
+            "retune": round3(retune_seconds),
             "setup": round3(setup),
             "routing": round3(routing),
             "check": round3(check_seconds),
@@ -527,6 +564,7 @@ async fn handle_route_board_native(
         via_gap: project_via_gap.unwrap_or(rules.clearance),
         max_skew: max_skew.unwrap_or(DEFAULT_MAX_SKEW_MM),
         width: project_width,
+        ..pairs::PairSettings::off()
     };
     if rules.via_drill >= rules.via_size {
         return Ok(invalid_arg(
@@ -615,7 +653,8 @@ pub(crate) fn tools() -> Vec<ToolDef> {
          (a crossover via pair where the pad order swaps between the ends), then the shorter \
          line of a pair or channel over `max_skew_mm` gets 45-degree bumps where there is \
          room; a leg that cannot be routed coupled is routed as two single nets and \
-         reported. Only through vias, one width for every single net; no arcs. Run DRC on the \
+         reported, and pairs finished by the single-net router are length-matched on the \
+         final copper. Only through vias, one width for every single net; no arcs. Run DRC on the \
          copy before using it.",
         json!({
             "type": "object",
@@ -827,6 +866,12 @@ mod tests {
                 via_gap: env("NATIVE_ROUTER_VIA_GAP", "0.25").parse().unwrap(),
                 max_skew: env("NATIVE_ROUTER_MAX_SKEW", "0.5").parse().unwrap(),
                 width: Some(0.12),
+                dogleg_short: env("NATIVE_ROUTER_DOGLEG", "1") == "1",
+                directional_sites: env("NATIVE_ROUTER_DIRECTIONAL", "1") == "1",
+                rip_up: env("NATIVE_ROUTER_RIPUP", "0") == "1",
+                orderings: env("NATIVE_ROUTER_PAIR_ORDERINGS", "1").parse().unwrap(),
+                open_fan_outs: env("NATIVE_ROUTER_OPEN_FANOUTS", "0") == "1",
+                retune: env("NATIVE_ROUTER_RETUNE", "1") == "1",
             },
         };
         let run = route_text(&text, &settings).unwrap();

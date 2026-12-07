@@ -219,6 +219,20 @@ pub(crate) struct Occupancy {
     pub fixed: Vec<u16>,
     pub present: Vec<u8>,
     pub history: Vec<u8>,
+    /// Optional via-site planes that depend on the direction of travel (a
+    /// coupled pair's via pair is oriented by it): `kinds * 4` planes of one
+    /// plane's cells each, indexed by [`direction_plane`]. Empty when unused.
+    pub directional: Vec<u16>,
+}
+
+/// The four direction classes of the 8 grid moves: along x, along y, and
+/// the two diagonals. Indexed like `search::DIRECTIONS`.
+pub(crate) const DIRECTION_CLASS: [usize; 8] = [0, 0, 1, 1, 2, 3, 3, 2];
+
+/// Index of a directional via-site plane: site `kind` for travel in
+/// direction class `class`.
+pub(crate) fn direction_plane(kind: usize, class: usize) -> usize {
+    kind * 4 + class
 }
 
 impl Occupancy {
@@ -228,6 +242,23 @@ impl Occupancy {
             fixed: vec![0; grid.total()],
             present: vec![0; grid.total()],
             history: vec![0; grid.total()],
+            directional: Vec::new(),
+        }
+    }
+
+    /// Count cells of the directional via-site planes.
+    pub(crate) fn add_directional(&mut self, cells: &[CellIndex]) {
+        for &cell in cells {
+            let slot = &mut self.directional[cell as usize];
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    /// Stop counting cells of the directional via-site planes.
+    pub(crate) fn remove_directional(&mut self, cells: &[CellIndex]) {
+        for &cell in cells {
+            let slot = &mut self.directional[cell as usize];
+            *slot = slot.saturating_sub(1);
         }
     }
 

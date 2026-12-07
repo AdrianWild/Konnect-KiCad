@@ -29,6 +29,9 @@ const GOOD_ENOUGH_MM: f64 = 0.01;
 pub(crate) struct LineTracks {
     pub pieces: Vec<(String, Vec<Point>)>,
     pub vias: Vec<Point>,
+    /// Where the line starts and ends past its fan-outs, for a coupled
+    /// line (none for direct tracks).
+    pub ends: Option<[Point; 2]>,
 }
 
 impl LineTracks {
@@ -56,11 +59,56 @@ pub(crate) struct RoutedLeg {
     pub centre_length: f64,
     /// Width of each line in mm.
     pub width: f64,
-    /// Two direct tracks for a very short leg, not a coupled route.
-    pub direct: bool,
+    /// How the leg was routed.
+    pub kind: LegKind,
+    /// Fan-outs (start, end) left for the single-net router to connect.
+    pub open_ends: [bool; 2],
+}
+
+/// How a leg was routed by the pair stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegKind {
+    /// A coupled pair found by the fat-track search.
+    Coupled,
+    /// A short coupled pair laid out directly between its launches with a
+    /// 45-degree dogleg.
+    Dogleg,
+    /// Two direct tracks, pad to pad, for a leg too short to couple.
+    Direct,
+}
+
+impl LegKind {
+    /// Its name in reports.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            LegKind::Coupled => "coupled",
+            LegKind::Dogleg => "dogleg",
+            LegKind::Direct => "direct",
+        }
+    }
 }
 
 impl RoutedLeg {
+    /// The leg without the fan-outs at the chosen ends (start, end), so the
+    /// single-net router connects those pads to the lines instead. `None`
+    /// for direct tracks, which have no fan-outs.
+    pub(crate) fn without_fan_outs(&self, ends: [bool; 2]) -> Option<RoutedLeg> {
+        let mut leg = self.clone();
+        for line in leg.lines.iter_mut() {
+            let line_ends = line.ends?;
+            if ends[0] {
+                let first = &mut line.pieces.first_mut()?.1;
+                *first = super::coupled::cut_at(first, line_ends[0], true)?;
+            }
+            if ends[1] {
+                let last = &mut line.pieces.last_mut()?.1;
+                *last = super::coupled::cut_at(last, line_ends[1], false)?;
+            }
+        }
+        leg.open_ends = [self.open_ends[0] || ends[0], self.open_ends[1] || ends[1]];
+        Some(leg)
+    }
+
     /// The leg's tracks and vias.
     pub(crate) fn copper(&self, rules: &Rules) -> (Vec<NewTrack>, Vec<NewVia>) {
         let mut tracks = Vec::new();
@@ -91,13 +139,15 @@ impl RoutedLeg {
 }
 
 /// P and N lengths of each pair over its coupled legs; `None` for a pair
-/// with a leg that was not routed coupled (its length is not known here).
+/// with a leg that was not routed coupled or has a fan-out left to the
+/// single-net router (its length is not known here).
 pub(crate) fn pair_lengths(legs: &[RoutedLeg], plan: &PairPlan) -> Vec<Option<(f64, f64)>> {
     (0..plan.pairs.len())
         .map(|pair| {
             let wanted = plan.legs.iter().filter(|l| l.pair == pair).count();
             let mine: Vec<&RoutedLeg> = legs.iter().filter(|l| l.pair == pair).collect();
-            (wanted > 0 && mine.len() == wanted).then(|| {
+            let complete = mine.iter().all(|leg| !leg.open_ends.contains(&true));
+            (wanted > 0 && mine.len() == wanted && complete).then(|| {
                 mine.iter().fold((0.0, 0.0), |(p, n), leg| {
                     (p + leg.lines[0].length(), n + leg.lines[1].length())
                 })
