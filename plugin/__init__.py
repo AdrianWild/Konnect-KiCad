@@ -25,14 +25,20 @@ _plugin_dir = os.path.dirname(os.path.abspath(__file__))
 if _plugin_dir not in sys.path:
     sys.path.insert(0, _plugin_dir)
 
-from settings_dialog import KonnectSettingsDialog, load_settings
+from settings_dialog import KonnectSettingsDialog, active_settings_path, load_settings
 from native_bridge import NativeSpecctraBridge
 import wx
 
 PLUGIN_DIR = _plugin_dir
 BINARY_NAME = "konnect.exe" if sys.platform == "win32" else "konnect"
 BINARY_PATH = os.path.join(PLUGIN_DIR, "bin", BINARY_NAME)
-SETTINGS_PATH = os.path.join(PLUGIN_DIR, "settings.json")
+
+
+
+def _settings_path():
+    """The settings file in use, looked up each time: saving in the dialog can
+    create the user-folder one while KiCad is running."""
+    return active_settings_path(PLUGIN_DIR)
 
 _server_process = None
 _server_thread = None
@@ -53,7 +59,7 @@ _native_bridge = NativeSpecctraBridge(pcbnew, wx)
 
 def _sync_native_bridge():
     """Apply the persisted KiCad-10 bridge setting without exposing internals."""
-    enabled = bool(load_settings(SETTINGS_PATH).get("native_specctra_bridge", False))
+    enabled = bool(load_settings(_settings_path()).get("native_specctra_bridge", False))
     if enabled:
         try:
             _native_bridge.start()
@@ -181,8 +187,9 @@ def _run_server():
     pid = None
     try:
         args = [_stage(BINARY_PATH)]
-        if os.path.exists(SETTINGS_PATH):
-            args += ["--config", _stage(SETTINGS_PATH)]
+        settings_path = _settings_path()
+        if os.path.exists(settings_path):
+            args += ["--config", _stage(settings_path)]
         # pcbnew has no valid stderr; inheriting gives konnect a broken
         # handle and tracing_subscriber errors on init. DEVNULL is a
         # valid sink.

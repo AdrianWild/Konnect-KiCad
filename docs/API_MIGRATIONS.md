@@ -3,6 +3,45 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: schematic sync, session import and pair audit (minor release)
+
+- `update_pcb_from_schematic`: footprints with custom-shape pads are now placed
+  with their pad shapes; `unsupported_library_footprint` remains only for what
+  KiCad 10's API cannot carry (convex-hull pad clearance, text inside a pad,
+  pad outlines with arc segments) and names the reason. Two opt-in arguments,
+  both off by default and part of the plan revision: `replace_changed_footprints`
+  turns a `footprint_id_changed` conflict into an in-place replacement reported
+  under `replaced_footprints`; `allow_routed_pad_net_change` turns a
+  `routed_pad_net_change` conflict into a reassignment reported under
+  `routed_pad_net_changes` (with the old-net copper still attached) and
+  `zones_not_inspected`. With both off, plans, codes and texts are unchanged.
+- `import_specctra_session`: wire ends on the net's existing tracks, arcs or
+  vias now count as landing, not only its pads; wire ends inside another net's
+  copper count against the session, refused past the old threshold and warned
+  below it (`nets_landing_on_other_nets`). New `nets` / `exclude_nets` filters.
+- `export_board_dsn`: new `planes`, `keepouts`, `protect_nets`,
+  `free_existing` and `layer_rules`; with none given the DSN is unchanged. The
+  reply adds `dsn_options` and `import_hint` when any is given.
+- `audit_diff_pair_order`: adds routed lengths and skew per pair and leg
+  (`routed`, `fully_routed`, `p_length_mm`, `n_length_mm`, `skew_mm`, `legs`),
+  `max_skew_mm` with `over_max_skew` / `pairs_over_max_skew`, and the top-level
+  `routing_measured`, `via_barrels` and `length_note`. Existing keys unchanged.
+
+## Unreleased: board text, SVG logos, board renders and settings (minor release)
+
+- `add_board_text`: text on a back layer (`B.*`) is now mirrored, as KiCad
+  mirrors it, so it reads from the back. Pass `mirror: false` for the old
+  result. The reply adds `mirror`.
+- `import_svg_logo`: outlines inside other outlines become holes (even-odd
+  fill), and on a live board each filled shape is its own graphic (KiCad kept
+  only the first polygon of one graphic). The reply adds `shape_count` and
+  `hole_count`; `polygon_count` still counts the SVG outlines.
+- `get_board_2d_view`: renders the board KiCad holds open, unsaved edits
+  included, and takes `board_source` (`saved` for the old behaviour).
+- Settings: the KiCad plugin's dialog saves `settings.json` to Konnect's user
+  folder, which the server now reads before a `settings.json` beside the
+  binary.
+
 ## Unreleased: leaner replies from load_toolset and query_traces (minor release)
 
 - `load_toolset`: each entry in `tools` is `{name}`; the `description` field is

@@ -6,10 +6,10 @@ PCBs in KiCad 10. This repository is an independent fork of
 AGPL-3.0 from upstream v0.13.0. It is not affiliated with or endorsed by the
 original authors.
 
-**291 tools across 25 on-demand toolsets.** That is 63 tools and four
+**301 tools across 26 on-demand toolsets.** That is 73 tools and five
 toolsets more than upstream v0.13.0.
 
-Current release: **2026.12.3** · [Changelog](CHANGELOG.md)
+Current release: **2026.12.6** · [Changelog](CHANGELOG.md)
 
 This README covers what the fork changes. For what Konnect is, how it works
 and how to set it up with an AI client, see the
@@ -20,7 +20,8 @@ apply to this fork unless a section below says otherwise.
 
 Release 2026.11.26 added 43 tools and many options to existing ones; the
 rows marked *2026.11.30* add 17 more from that release, and those marked
-*2026.12.3* add 3 more from that one. Each file-based
+*2026.12.3* add 3 more from that one, and those marked *2026.12.6* add 10
+more from this one. Each file-based
 feature is checked by KiCad's own re-save, render, netlist, DRC or ERC; each
 live-board feature was exercised against a running KiCad 10.0.7.
 
@@ -39,6 +40,9 @@ live-board feature was exercised against a running KiCad 10.0.7.
 | PCB (*2026.11.30*) | teardrops built by KiCad's own generator; dimensions, barcodes and groups; adding copper layers to an open board |
 | Schematic (*2026.11.30*) | DXF and PostScript plots; embedded images |
 | Design checks (*2026.12.3*) | `find_pour_fragments` (pour pieces cut off from their net, located, and joined with one via each), `audit_diff_pair_order` (differential pairs that must cross themselves, and the series parts to swap), `find_routing_blockers` (why a pad cannot be routed: the route to move, or a path if there is room) |
+| Routing (*2026.12.6*) | `autoroute_board` (one-call autorouting with KiCadRoutingTools: escape fan-out, several net orderings scored by DRC, the best added in one undo step), `route_board_native` (experimental: Konnect's own router, with coupled and length-matched differential pairs, to a separate file), `edit_routing`, `find_via_sites` and `tune_pair_length` (new toolset `pcb_routing_edit`) |
+| Checks (*2026.12.6*) | `audit_return_paths` (fast nets over plane gaps and splits), `check_board_link` (two connectors on two boards compared pin by pin) |
+| Schematic text (*2026.12.6*) | `list_schematic_texts`, `edit_schematic_text`, `delete_schematic_text` |
 | Several KiCads and AI sessions (*2026.11.30*) | Konnect finds the KiCad that has the board open, and live calls to one KiCad take turns across sessions |
 
 Also in this release:
@@ -63,7 +67,7 @@ only; on other platforms, build from source.
 
 **KiCad plugin (macOS, Apple Silicon)**
 
-1. Download `konnect-pcm-v2026.11.29-macos.zip` from this repository's Releases
+1. Download `konnect-pcm-v2026.12.6-macos.zip` from this repository's Releases
    page.
 2. In KiCad, open **Plugin and Content Manager → Install from File** and select
    the zip.

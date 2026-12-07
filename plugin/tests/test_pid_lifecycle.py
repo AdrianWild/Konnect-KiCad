@@ -35,6 +35,7 @@ def _load_plugin():
     settings_dialog = types.ModuleType("settings_dialog")
     settings_dialog.KonnectSettingsDialog = object
     settings_dialog.load_settings = lambda *a, **k: {}
+    settings_dialog.active_settings_path = lambda plugin_dir: "settings.json"
     sys.modules.setdefault("settings_dialog", settings_dialog)
 
     if _PLUGIN_DIR not in sys.path:

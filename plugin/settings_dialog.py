@@ -4,7 +4,10 @@ Konnect — Settings Dialog.
 wxPython dialog for configuring the MCP server: paths and
 server control. Launched from the KiCAD Tools menu via the action plugin.
 
-Settings persist to settings.json in the plugin directory.
+Settings persist to settings.json in Konnect's user folder (on macOS
+~/Library/Application Support/konnect), which survives reinstalling the
+plugin. A settings.json left in the plugin folder by an older version is read
+when the user folder has none.
 """
 
 import json
@@ -33,6 +36,29 @@ TRANSPORTS = ["stdio", "http", "both"]
 
 # ─── Settings I/O ────────────────────────────────────────────────────────────
 
+def user_settings_path():
+    """Where settings are kept: Konnect's own user folder, outside the plugin
+    folder, so reinstalling or updating the plugin does not wipe them. The Konnect
+    server looks here too."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.path.expanduser("~/.config")
+    return os.path.join(base, "konnect", "settings.json")
+
+
+def active_settings_path(plugin_dir):
+    """The settings file in use: the user folder's, else one an older version
+    left in the plugin folder, else the user folder's (not yet written)."""
+    user_path = user_settings_path()
+    legacy_path = os.path.join(plugin_dir, "settings.json")
+    if os.path.exists(user_path) or not os.path.exists(legacy_path):
+        return user_path
+    return legacy_path
+
+
 def load_settings(settings_path):
     """Load settings from JSON, falling back to defaults."""
     settings = dict(DEFAULT_SETTINGS)
@@ -47,7 +73,10 @@ def load_settings(settings_path):
 
 
 def save_settings(settings_path, settings):
-    """Write settings to JSON."""
+    """Write settings to JSON, creating the folder if needed."""
+    folder = os.path.dirname(settings_path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
     with open(settings_path, "w") as f:
         json.dump(settings, f, indent=2)
 
@@ -169,8 +198,10 @@ class KonnectSettingsDialog(wx.Dialog):
         )
         self.plugin_dir = plugin_dir
         self.binary_path = binary_path
-        self.settings_path = os.path.join(plugin_dir, "settings.json")
-        self.settings = load_settings(self.settings_path)
+        # Read the file in use (an older plugin-folder one included), but always
+        # save to the user folder, so the next reinstall keeps the settings.
+        self.settings = load_settings(active_settings_path(plugin_dir))
+        self.settings_path = user_settings_path()
         self._server_running = server_running
         self._native_bridge_available = native_bridge_available
         self._native_bridge_running = native_bridge_running

@@ -354,7 +354,7 @@ result is not what you expect.
 
 Common install paths are auto-detected (including the Windows registry). If
 your install is somewhere unusual, set the path in the plugin settings dialog
-in a `settings.json` beside the binary, or in a `konnect.toml` in the working directory (`kicad_cli`). Discovery order is `konnect.toml` and `settings.json` in the CWD, then `settings.json` next to the binary and one level up, then the platform config dir. **Only the first existing file is loaded — later ones are not merged in**, so a `kicad_cli` set in a lower-priority file is ignored while a higher-priority file exists. A file under any other name is only read when passed with `--config`.
+in a `settings.json` beside the binary, or in a `konnect.toml` in the working directory (`kicad_cli`). Discovery order is `konnect.toml` and `settings.json` in the CWD, then `settings.json` in Konnect's user folder (`~/Library/Application Support/konnect/` on macOS, `%APPDATA%\\konnect\\` on Windows, `~/.config/konnect/` on Linux), then `settings.json` next to the binary and one level up, then `config.toml` in that user folder. The KiCad plugin's settings dialog saves to the user folder, so reinstalling the plugin keeps the settings; a `settings.json` an older plugin left in the plugin folder is still read until the dialog saves once. **Only the first existing file is loaded — later ones are not merged in**, so a `kicad_cli` set in a lower-priority file is ignored while a higher-priority file exists. A file under any other name is only read when passed with `--config`.
 
 If a setting appears to be ignored, call `get_installation_info` and read its
 `configuration` block: `selected_path` is the file that configured the running
@@ -527,7 +527,7 @@ callable tools, the fix is to make the *first* listing complete:
 ```
 
 in `konnect.toml` in the working directory, or a `settings.json` beside the binary. Every toolset is then loaded at
-startup, so `tools/list` carries all 298 tools from the first call.
+startup, so `tools/list` carries all 308 tools from the first call.
 
 It is off by default because it costs what the router exists to save: roughly
 25K tokens per listing instead of ~2K. Turn it on only if your client needs it.

@@ -12,8 +12,8 @@ Compatibility notes for removed or narrowed arguments are recorded in
 
 ## Overview
 
-- **25 toolsets** organized into 10 categories
-- **291 registered tools** + **7 always-visible meta-tools** = **298 total**
+- **26 toolsets** organized into 10 categories
+- **301 registered tools** + **7 always-visible meta-tools** = **308 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -28,7 +28,7 @@ and Windows servers do not.
 
 | Tool | Purpose |
 |------|---------|
-| `list_toolboxes` | List all 25 toolsets with category, tool count, and whether each is currently loaded. The LLM's starting point. |
+| `list_toolboxes` | List all 26 toolsets with category, tool count, and whether each is currently loaded. The LLM's starting point. |
 | `load_toolset` | Load a toolset by name to expose its tools in `tools/list`. Returns the names of the tools added (their descriptions arrive through `tools/list`; `include_descriptions` repeats them). |
 | `unload_toolset` | Unload a toolset to prune its tools from `tools/list`. Use when switching tasks to keep context small. |
 | `get_active_toolsets` | Return the currently loaded toolsets and how many tools each provides. |
@@ -192,8 +192,8 @@ and Windows servers do not.
 | `batch_place_components` | Place multiple symbols from KiCAD libraries in one write with committed-file readback. Copies each library Value and Footprint unless that entry explicitly overrides it, preserves every saved hierarchy instance, and preflights stale metadata before any placement. Pass explicit references -- there is no auto-numbering; an omitted reference becomes '?' like an eeschema-unannotated symbol, same as `add_schematic_component`. |
 | `batch_connect_pins` | Connect multiple component pin pairs by reference and pin number, in a single file read/write cycle. |
 
-### `sch_drawing` · 6 tools
-**Purpose:** Schematic graphics, text boxes, embedded images, net-class directive labels, bus aliases, and renaming a net's labels.
+### `sch_drawing` · 9 tools
+**Purpose:** Schematic graphics, text boxes, embedded images, net-class directive labels, bus aliases, renaming a net's labels, and listing, editing or deleting free text.
 **Source:** [`crates/konnect-core/src/tools/sch_drawing.rs`](crates/konnect-core/src/tools/sch_drawing.rs)
 
 | Tool | Description |
@@ -204,6 +204,9 @@ and Windows servers do not.
 | `set_bus_alias` | Define, replace or remove a bus alias (a named group of signals) in the `.kicad_pro`, where KiCad 10 keeps them. |
 | `rename_schematic_net` | Rename a net on one sheet by renaming every local, global and hierarchical label that names it; refuses when none match and warns when the new name already exists on the sheet. |
 | `add_schematic_image` | Embed a PNG or JPEG in a sheet, centred on `x`,`y` at `scale`; the bytes are stored in the `.kicad_sch` and KiCad plots them in SVG and PDF. Returns the UUID (`batch_delete` removes it) and the size on the sheet, which follows the image's own resolution (300 PPI when it states none). Refuses non-PNG/JPEG content, files over 10 MiB and a non-positive scale. |
+| `list_schematic_texts` | List a sheet's free text and text boxes (not labels): UUID, kind, text, position and rotation; `contains` filters. Read-only. |
+| `edit_schematic_text` | Change a free text or text box by UUID: its text, its position, or both; the rest is kept. Writes only if the file did not change since it was read. |
+| `delete_schematic_text` | Delete a free text or text box by UUID. Writes only if the file did not change since it was read. |
 
 ### `sch_export` · 12 tools
 **Purpose:** Export schematic to SVG/PDF/DXF/PostScript/PNG/netlist, run ERC, run a SPICE simulation, and synchronize a live PCB.
@@ -222,7 +225,7 @@ and Windows servers do not.
 | `run_erc` | Run the Electrical Rules Check via kicad-cli and return violations filtered by severity. A report that is not in kicad-cli's ERC shape is an error, never zero violations. |
 | `run_spice_simulation` | Simulate the schematic with ngspice: KiCad exports the SPICE netlist, ngspice runs one analysis (`op`, `tran`, `ac`, `dc`, `tf`, `noise`) in batch mode, and each result vector is summarised (value, or first/last/min/max and optionally the sampled curve). Needs an `ngspice` executable; only one plain analysis command is accepted. Source: `simulation.rs`. |
 | `fix_connectivity` | Scan for near-miss wire endpoints within `snap_tolerance` of a pin/label and snap them into place. Supports `dry_run`. |
-| `update_pcb_from_schematic` | Plan or atomically apply saved schematic hierarchy changes to the live KiCad PCB. Defaults to a non-mutating dry run; apply requires its exact plan revision. Preserves placement, routing, board-only footprints, and footprint artwork. A symbol with no footprint assigned is reported under `unassigned_footprints` and the sync proceeds for every other component. A library footprint that cannot be placed, or a connected pad its footprint does not have, makes the dry run a conflict whose diagnostics name the footprint and every part that needs it. |
+| `update_pcb_from_schematic` | Plan or atomically apply saved schematic hierarchy changes to the live KiCad PCB. Defaults to a non-mutating dry run; apply requires its exact plan revision. Preserves placement, routing, board-only footprints, and footprint artwork. A symbol with no footprint assigned is reported under `unassigned_footprints` and the sync proceeds for every other component. A library footprint that cannot be placed, or a connected pad its footprint does not have, makes the dry run a conflict whose diagnostics name the footprint and every part that needs it. Footprints with custom-shape pads are placed with their pad shapes. `replace_changed_footprints` swaps a part whose footprint changed in place, keeping position, rotation, side, lock and field placement (listed under `replaced_footprints`); `allow_routed_pad_net_change` lets a routed pad take its new net and lists the old-net copper still touching it, deleting nothing. Both are off by default and must match between dry run and apply. |
 
 ### `sch_hierarchy` · 16 tools
 **Purpose:** Sheet files and hierarchical sheets: create a schematic file and set its page size and title block, add/edit/move/delete/duplicate a sheet, hierarchy and page-numbering queries, import/add/edit/delete sheet pins, pin/label sync validation.
@@ -268,9 +271,9 @@ and Windows servers do not.
 | `delete_graphics` | Delete board graphics (lines, rects, arcs, circles, polys, curves, text, textboxes, dimensions) matching a UUID/layer/type filter; `dry_run` lists them instead. |
 | `add_mounting_hole` | Add an NPTH mounting hole footprint at the specified position, under the MountingHole library name stock KiCad 10 ships for that drill; a drill with no shipped footprint is refused. |
 | `add_board_graphic` | Draw lines, rectangles, circles, arcs and polygons on any layer of the live board in one undo step — including a non-rectangular outline, cutouts and slots on Edge.Cuts. Every shape is validated before anything is sent; returns each shape's UUID. Live only. |
-| `add_board_text` | Add a silkscreen or fabrication text string to the board. |
+| `add_board_text` | Add a silkscreen or fabrication text string to the board. Text on a back layer (B.*) is mirrored so it reads from the back, as KiCad does; `mirror` overrides. |
 | `add_zone` | Add a copper fill zone polygon on a specified layer and net, with optional `name`, `priority` and `pad_connection` (`solid`/`thermal`/`none`), and — on a live board only — `additional_layers` (one outline on several layers), thermal gap and spoke width, island removal (`always`/`never`/`below_area`) and a hatched fill. Tries KiCad IPC first — a live board gets the zone through the API and a refill, so it appears immediately and is undoable — and falls back to an S-expression file insert only when no live KiCad answers, reporting `source` and a `warning` when it does. Refuses a net the board does not declare rather than binding copper to net 0, and refuses outright if KiCad answers but rejects the request. |
-| `import_svg_logo` | Import an SVG file as filled silkscreen/copper artwork (curves flattened to polygons). |
+| `import_svg_logo` | Import an SVG file as filled silkscreen/copper artwork (curves flattened to polygons). Outlines inside other outlines are holes (even-odd fill), so letters keep their counters; each filled shape is its own graphic. |
 | `get_board_title_block` | Read the PCB's title block from the live board: title, date, revision, company, comment lines 1-9. Source: `pcb_live_state.rs`. |
 | `set_board_title_block` | Set PCB title-block entries on the live board; omitted entries are kept, an empty string clears one. Answers with what KiCad reports afterwards. |
 | `get_text_variables` | Read the project's `${NAME}` text variables, from the running KiCad when it serves them, otherwise from the saved `.kicad_pro`; `source` says which. |
@@ -303,7 +306,7 @@ and Windows servers do not.
 | `place_component_array` | Place multiple copies of a footprint in a grid or line array via KiCAD IPC. |
 | `align_components` | Align multiple footprints along a common X or Y axis via KiCAD IPC. |
 | `duplicate_component` | Duplicate an existing footprint at a new position via KiCAD IPC. |
-| `get_board_2d_view` | Render the board with kicad-cli and return a base64 PNG. This is the 3-D render, not a layer plot, and takes no layer selection — use `export_svg` for layer-aware output. Top view by default; `side`, `rotate`, `zoom`, `pan`, `perspective`, `quality` and `background` control the camera and look. |
+| `get_board_2d_view` | Render the board with kicad-cli and return a base64 PNG. This is the 3-D render, not a layer plot, and takes no layer selection — use `export_svg` for layer-aware output. Top view by default; `side`, `rotate`, `zoom`, `pan`, `perspective`, `quality` and `background` control the camera and look. Renders the board as KiCad holds it when open (unsaved edits included), else the saved file; `board_source` chooses. |
 
 ### `pcb_routing` · 20 tools
 **Purpose:** Traces (straight, arc, multi-point path), vias (through, blind, buried, micro), per-net routed length, net classes, differential pairs, and strict Specctra SES import.
@@ -346,6 +349,16 @@ and Windows servers do not.
 | `find_pour_fragments` | Find pieces of a copper pour cut off from the rest of their net, which KiCad's DRC reports only as an unconnected zone at the zone's origin. Reads the fill as KiCad last computed it on the live board, groups each net's pour pieces, vias, pads and tracks by what touches what (thermal spokes included), and lists every group that is not part of the net's largest body of copper: layer, centre, bounding box, area and the pads it carries. `add_vias` adds one through via per group, inside the piece and on the net's main pour on another layer, clear of other nets, the board edge and via keepouts; one undo step, `dry_run` first. Zones with no fill are listed. |
 | `set_teardrops` | Add or remove teardrops on a closed board, built by KiCad itself: switches KiCad's teardrop settings on (or off) for the chosen pads and vias with KiCad's Python, then has kicad-cli refill the zones, which runs KiCad's teardrop generator and DRC, and writes the result back only if the board did not change meanwhile. KiCad keeps them current on every later refill. Refuses a board open in KiCad, whose API cannot set this. |
 
+
+### `pcb_routing_edit` · 3 tools
+**Purpose:** Batch routing edits checked for clearance before they apply, legal via sites near a point, and length tuning with 45-degree bumps.
+**Source:** [`crates/konnect-core/src/tools/edit_routing.rs`](crates/konnect-core/src/tools/edit_routing.rs), [`crates/konnect-core/src/tools/length_tuning.rs`](crates/konnect-core/src/tools/length_tuning.rs)
+
+| Tool | Description |
+|------|-------------|
+| `edit_routing` | Apply a batch of routing edits to the live board as one undo step: `delete` by UUID, `delete_area` (a net's unlocked routing inside a rectangle), `track` (points on a layer), `via` (through, or blind/buried with start and end layers) and `move_via`. Every new or moved item is first checked against the board as it will be: other nets' pads, tracks and vias, the board edge and rule areas (pours give way unless `pours_block`). A failed check refuses the whole batch with coordinates unless `force`; dangling ends and tracks left behind by a moved via are warnings. `dry_run` reports without changing anything. |
+| `find_via_sites` | List legal through-via spots near a point, nearest first and spaced apart: clear of other nets on every layer, inside the board and out of via keepouts, optionally on a net's main pour on given layers (`on_pour_layers`). Live board, read-only. |
+| `tune_pair_length` | Lengthen a net to `target_length_mm`, or the shorter line of a `pair` to match its partner, with 45-degree bumps on one straight track (the longest on the path unless `segment_uuid`), on the side away from the partner and clear of other copper. Lengths are measured pad to pad through the routing. One undo step; `dry_run` returns the plan and resulting length. Only lengthens; refuses a track with a branch joined part-way along it. |
 
 ### `pcb_annotation` · 5 tools
 **Purpose:** Dimensions, barcodes (QR, Micro QR, Data Matrix, Code 39/128) and groups on the live board: add, list, delete or dissolve.
@@ -453,7 +466,7 @@ and Windows servers do not.
 
 ## Integration
 
-### `integration` · 11 tools
+### `integration` · 13 tools
 **Purpose:** JLCPCB parts database, datasheet URLs, and autorouting for any board: DSN export with KiCad's own exporter, local Freerouting, session import onto the live board.
 **Source:** [`crates/konnect-core/src/tools/integration.rs`](crates/konnect-core/src/tools/integration.rs)
 
@@ -467,9 +480,11 @@ and Windows servers do not.
 | `enrich_datasheets` | Fetch and cache datasheet URLs for all components in a schematic (LCSC API). |
 | `get_datasheet_url` | Retrieve the datasheet URL for a component by MPN or LCSC ID — from the local JLCPCB catalog first, falling back to the LCSC API. |
 | `check_freerouting` | Locate a Freerouting installation, including KiCad PCM plugin directories, then report `engine_found`, `native_mcp_available`, and `bridge_available` as separate observed facts. |
-| `route_specctra_dsn` | Route a DSN through the discovered local Freerouting JAR's native headless MCP server and create a new SES without cloud upload or replacement. The owned unauthenticated service is loopback-only; its child is reaped on every exit path. |
-| `export_board_dsn` | Export a Specctra DSN of any board: any layer count, parts on both sides, curved outlines and cutouts, zones as planes, existing routing (locked routing fixed). `exporter: kicad` runs KiCad's own exporter through KiCad's Python on a private copy (live board with unsaved edits, or the saved file, with the `.kicad_pro` for net classes); `exporter: konnect` writes it from KiCad's live data (exact pad copper from KiCad, round pads as circles), which works on KiCad 11; `auto` picks KiCad's when its Python is there. `unrouted_nets` leaves plane nets out of the routing job. |
-| `import_specctra_session` | Import any Specctra `.ses` onto the board open in KiCad in one undo step, without a manifest. Never moves a footprint; skips routing already on the board and the fixed wiring Freerouting writes back; refuses before changing anything when a net or layer is missing or the routing does not land on the board's pads. `mode: replace` first removes unlocked routing the session no longer contains, on the nets it routes. Reports the narrowest new track. |
+| `route_specctra_dsn` | Route a DSN through the discovered local Freerouting JAR's native headless MCP server and create a new SES without cloud upload or replacement. The owned unauthenticated service is loopback-only; its child is reaped on every exit path. `max_passes` and the job timeout now reach Freerouting (they were ignored before, so its own config, often 2 passes, applied). `stop_after_stale_passes` (default 7; 0 = off) stops the job once the best score has stopped improving and returns Freerouting's best board; the reply lists score and unrouted per pass. |
+| `autoroute_board` | Route a board in one call with KiCadRoutingTools (installed separately; `router_dir` or `KONNECT_KRT_DIR`): fans out fine-pitch QFN/DFN parts first, runs several net orderings in parallel, scores each with KiCad's DRC and keeps the best, then adds its copper to the open board as one undo step (or writes the closed file). Works on a private copy, so the project's rules files are never changed, and pins the router's minimums to the board's own DRC rules. Pour nets and plane layers are left out by default. `dry_run` compares the orderings without changing anything. |
+| `route_board_native` | *Experimental.* Konnect's own router: reads the saved board, routes the chosen nets on a 0.05 mm grid with vias (sequential pass, then negotiated-congestion repair, several orderings in parallel threads), checks every new item against the rules, and writes the result to a separate `output` file; never the board itself. Differential pairs (`pairs`: `auto` by name and through series capacitors, `off`, or a list of [P, N]) are routed first as coupled pairs at `pair_gap_mm` with side-by-side via pairs, then length-matched per pair and per channel to `max_skew_mm` with bumps; a leg with no room falls back to single nets and the report says why (`pairs`, `pair_quality`). `escape` picks how pins leave fine-pitch parts (`late_stubs`, `stubs`, `flow`: all pins of a part assigned at once by min-cost flow, `off`). One width and clearance for all other nets, through vias only. |
+| `export_board_dsn` | Export a Specctra DSN of any board: any layer count, parts on both sides, curved outlines and cutouts, zones as planes, existing routing (locked routing fixed). `exporter: kicad` runs KiCad's own exporter through KiCad's Python on a private copy (live board with unsaved edits, or the saved file, with the `.kicad_pro` for net classes); `exporter: konnect` writes it from KiCad's live data (exact pad copper from KiCad, round pads as circles), which works on KiCad 11; `auto` picks KiCad's when its Python is there. `unrouted_nets` leaves plane nets out of the routing job. Options for Freerouting: `planes: drop` and `keepouts: drop` (vias are no longer blocked by them; board-outline holes kept), `protect_nets` (their wiring is kept, other nets' wiring may be ripped up), `free_existing` (other nets' unlocked wiring removed), and `layer_rules` (a net or class limited to some layers). Freerouting never routes on a layer KiCad marks as a power plane. |
+| `import_specctra_session` | Import any Specctra `.ses` onto the board open in KiCad in one undo step, without a manifest. Never moves a footprint; skips routing already on the board and the fixed wiring Freerouting writes back; refuses before changing anything when a net or layer is missing or the routing does not land on the board's pads. `mode: replace` first removes unlocked routing the session no longer contains, on the nets it routes. Reports the narrowest new track. Wires may end on the net's existing tracks or vias as well as its pads; a session that lands on other nets' copper is refused (or warned, when only a few nets do). `nets` / `exclude_nets` import only some nets, e.g. fast nets in add mode, the rest in replace mode. |
 
 Migration from the former `autoroute` tool: use `export_specctra_dsn`,
 `route_specctra_dsn`, then `plan_specctra_ses_import` / `apply_specctra_ses`.
@@ -480,7 +495,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Verification
 
-### `verification` · 16 tools
+### `verification` · 17 tools
 **Purpose:** DRC, markers in KiCad's DRC panel, design rules, custom DRC rules, DRC/ERC severities, layer constraints, clearance checks, why a pad cannot be routed, KiCAD UI control. ERC lives in `sch_export` (`run_erc`), not here.
 **Source:** [`crates/konnect-core/src/tools/verification.rs`](crates/konnect-core/src/tools/verification.rs)
 
@@ -502,6 +517,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `set_layer_constraints` | Set per-layer design constraints (min trace width, clearance) as named rules in the sibling `.kicad_dru` custom-rules file. |
 | `check_clearance` | Measure footprint spacing from the live KiCad board when open, otherwise the saved file. `mode: "anchor"` (default) preserves placement-origin distance and its deprecated `distance_mm` alias. `mode: "courtyard"` measures transformed authored-courtyard bbox edge distance, reports overlap, and refuses absent/unreadable courtyards or opposite-side comparisons. Neither mode measures copper clearance; use `run_drc` for that. |
 | `find_routing_blockers` | Say why a pad cannot be routed to the rest of its net. Lays a grid round the pad on every copper layer (other nets' pads, tracks and vias plus clearance, the board edge, rule areas; where a through via fits) and searches outward from the pad and the copper already joined to it. If it reaches unjoined copper of the net it returns the path: length, vias and corners per layer, and the other nets' pours it cuts through (they give way on refill unless `pours_block`). If not, it tries moving each nearby route (a via with its tracks counts as one), then pairs, and names what opens a way. When this end is free but the other end is closed off, it names that end's pads. Track width, clearance and via size default to the net's netclass. Read-only. |
+| `audit_return_paths` | Check that fast nets (differential pairs found by name, plus `nets`) run over solid plane on the layers next to them. Reports stretches over a gap or a split between planes, runs along a fill edge, reference changes along a track and at vias, and other nets' tracks running through a plane on an inner layer (`tracks_through_planes`). Fills as KiCad last computed them; gaps that are only a via's clearance hole are ignored. Live board, read-only. |
 
 ---
 
@@ -525,7 +541,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Design Review
 
-### `design_review` · 7 tools
+### `design_review` · 8 tools
 **Purpose:** AI-powered design audits: decoupling, connections, power rails, DFM, BOM health, differential-pair order.
 **Source:** [`crates/konnect-core/src/tools/design_review.rs`](crates/konnect-core/src/tools/design_review.rs)
 
@@ -537,7 +553,8 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `audit_manufacturing` | DFM checks for the configured fab house: component spacing, silkscreen overlap, via-in-pad, acid traps, board-outline issues. |
 | `run_design_review` | Run all available audit checks across every reachable schematic sheet and produce a consolidated report with status, coverage, and diagnostics. Returns `INCOMPLETE` rather than approval when coverage is partial or failed. |
 | `check_bom_health` | Analyze the BOM for supply-chain risks: parts with no MPN, lifecycle warnings, low stock, unavailable from preferred distributors. Defaults to one file; `schematic_scope: hierarchy` covers every reachable sheet instance. |
-| `audit_diff_pair_order` | Find differential pairs whose P and N lines swap sides between two parts, so the routed pair must cross itself. Pairs come from net names (`+`/`-`, `P`/`N`, `DP`/`DM`) or `pairs`, and are followed through series parts (AC-coupling capacitors) onto unnamed nets. Each leg is judged by the side P is on as the pair leaves one part and enters the next: outward through the part's nearer courtyard edge, along a series part's axis, and at the pins facing the leg on flow-through parts. Says when swapping two series parts untwists both legs, and when a leg changes board side anyway. Reads the live board, else the saved file. Read-only. |
+| `audit_diff_pair_order` | Find differential pairs whose P and N lines swap sides between two parts, so the routed pair must cross itself. Pairs come from net names (`+`/`-`, `P`/`N`, `DP`/`DM`) or `pairs`, and are followed through series parts (AC-coupling capacitors) onto unnamed nets. Each leg is judged by the side P is on as the pair leaves one part and enters the next: outward through the part's nearer courtyard edge, along a series part's axis, and at the pins facing the leg on flow-through parts. Says when swapping two series parts untwists both legs, and when a leg changes board side anyway. On a routed board it also measures each line's length pad to pad through the routing (stubs and branches excluded, via barrels when the stackup gives thicknesses) and the skew per leg and pair; `max_skew_mm` flags pairs over it. Reads the live board, else the saved file. Read-only. |
+| `check_board_link` | Compare two connectors on two boards (or schematics) pin by pin: `direct`, `flat_cable` (pin n to N+1-n), `pin_map`, or `mirrored` (pins paired from their positions when the boards are stacked, `a_above_b` / `b_above_a` / `face_to_face`). Nets match by last path component after `net_aliases`; reports power-to-ground, wrong-voltage and signal-on-supply errors, naming differences and one-sided pins. Live board when open, else the saved file. Read-only. |
 
 ---
 
