@@ -53,10 +53,42 @@ Also in this release:
   mirror are faster. *2026.11.30:* repeat symbol searches take milliseconds
   instead of seconds, custom DRC rules list instantly when unchanged, plane
   fan-out is about ten times faster, and `load_toolset` and `query_traces`
-  send much smaller replies. Figures are in the [changelog](CHANGELOG.md).
+  send much smaller replies. *2026.12.6:* `route_specctra_dsn` sends
+  settings Freerouting 2.5 actually honours and stops once it stops
+  improving (`stop_after_stale_passes`, default 7): about 82 s to 65 s on
+  the board below, with the same result. Figures are in the
+  [changelog](CHANGELOG.md).
 - **Limits:** teardrops need the board closed in KiCad (its API cannot set
   them); schematic HPGL plots are gone from KiCad 10. The changelog lists
   everything that was and was not verified.
+
+### Autorouting benchmark
+
+A dense 4-layer board (218 signal connections, 25 differential-pair legs,
+signals on F.Cu, In2.Cu and B.Cu), each router started from the same
+unrouted board and scored by KiCad's DRC. "New DRC errors" excludes the six
+the placed board already has.
+
+| Router | Time | Left open | New DRC errors |
+|---|---|---|---|
+| Freerouting 2.5, via `route_specctra_dsn` | 65 s | 6 | 187 (tracks necked below the minimum width) |
+| KiCadRoutingTools, plain | 30 s | 10 | 5 |
+| KiCadRoutingTools, escape fan-out first | 28 s | 3 | 3 |
+| `autoroute_board` (3 orderings, best kept) | 40 s | 2 | 0 |
+| `route_board_native` (4 orderings) | 8 s | 0 | 0 |
+
+Differential pairs in `route_board_native` on the same board:
+
+| Version | Legs coupled / direct / single nets | Worst pair skew | Worst channel skew |
+|---|---|---|---|
+| Pairs routed as single nets | 0 / 0 / 25 | 7.9 mm | 8.2 mm |
+| 2026.12.6 | 11 / 6 / 8 | 3.0 mm | 3.1 mm |
+| Next release (unreleased) | 15 / 2 / 8 | 1.0 mm | 0.5 mm |
+
+Min-cost-flow escape routing (`escape: "flow"`) gave the fastest run
+(4.9 s) but left one connection open, so it is not the default.
+`route_board_native` is experimental: it writes to a separate file and uses
+one track width for all nets other than pairs.
 
 Every tool, by toolset, is in [tool-directory.md](tool-directory.md).
 
