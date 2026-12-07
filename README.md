@@ -9,7 +9,7 @@ original authors.
 **301 tools across 26 on-demand toolsets.** That is 73 tools and five
 toolsets more than upstream v0.13.0.
 
-Current release: **2026.12.6** · [Changelog](CHANGELOG.md)
+Current release: **2026.12.7** · [Changelog](CHANGELOG.md)
 
 This README covers what the fork changes. For what Konnect is, how it works
 and how to set it up with an AI client, see the
@@ -83,7 +83,7 @@ Differential pairs in `route_board_native` on the same board:
 |---|---|---|---|
 | Pairs routed as single nets | 0 / 0 / 25 | 7.9 mm | 8.2 mm |
 | 2026.12.6 | 11 / 6 / 8 | 3.0 mm | 3.1 mm |
-| Next release (unreleased) | 15 / 2 / 8 | 1.0 mm | 0.5 mm |
+| 2026.12.7 | 15 / 2 / 8 | 1.0 mm | 0.5 mm |
 
 Min-cost-flow escape routing (`escape: "flow"`) gave the fastest run
 (4.9 s) but left one connection open, so it is not the default.
@@ -99,7 +99,7 @@ only; on other platforms, build from source.
 
 **KiCad plugin (macOS, Apple Silicon)**
 
-1. Download `konnect-pcm-v2026.12.6-macos.zip` from this repository's Releases
+1. Download `konnect-pcm-v2026.12.7-macos.zip` from this repository's Releases
    page.
 2. In KiCad, open **Plugin and Content Manager → Install from File** and select
    the zip.

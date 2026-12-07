@@ -4,7 +4,9 @@ Releases are versioned by date, `YYYY.M.D`
 (see [Versioning](docs/TESTING_AND_RELEASE.md#versioning)). Argument-level
 compatibility notes are in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
-## Unreleased
+## 2026.12.7
+
+Better differential pairs in `route_board_native`. No tools added or removed.
 
 ### Changed
 
@@ -18,7 +20,7 @@ compatibility notes are in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 | snowCrash, 25 pair legs | Time | Left open | Legs coupled / direct / single nets | Worst pair skew | Worst channel skew |
 |---|---|---|---|---|---|
 | 2026.12.6 | 7.7 s | 0 | 11 / 6 / 8 | 3.03 mm | 3.05 mm |
-| This release | 8.2 s | 0 | 15 / 2 / 8 | 1.01 mm | 0.51 mm |
+| 2026.12.7 | 8.2 s | 0 | 15 / 2 / 8 | 1.01 mm | 0.51 mm |
 
 Rip-up and retry between pair legs, and a second leg ordering, were tried
 and gave no gain on this board; they are not used.
